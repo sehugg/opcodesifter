@@ -645,10 +645,20 @@ M4 implementation notes:
   target, and scan→optimize on the golden corpus.
 
 **Phase 2 (explicitly later, architecturally anticipated):**
-decode-first fragment discovery (basic blocks instead of every offset);
 liveness-aware contexts (which symbols are live-out at a site);
-structured + adversarial vector sets; SMT/exhaustive promotion of
-clusters to trusted rules.
+SMT/exhaustive promotion of clusters to trusted rules.
+(Decode-first discovery and structured/adversarial vectors are
+done, below.)
+
+Both remaining items are **designed** in the companion document
+[`DESIGN-phase2.md`](DESIGN-phase2.md): liveness as a post-pass
+`liveness` command writing per-occurrence `contexts` rows (with an
+explicit `truncated` lower-bound flag), and promotion as a
+`promote` command proving equivalence over a recorded domain
+`D` (exhaustive tier with a no-indexed-addressing soundness
+line, dense tier otherwise, refutation with counterexample).
+The two share a use/def table in `core::opcode` (§1 of the
+companion doc) and compose into sound subset rewriting.
 
 Phase 2, item: **structured + adversarial vector sets** ✅
 (implemented) — `v2-structured`: 5 constants + 4 patterns +
