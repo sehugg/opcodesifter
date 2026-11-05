@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/executor-6502",
+    "crates/store",
+    "crates/cli",
+]
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.74"
+license = "ISC"

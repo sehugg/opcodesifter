@@ -1,0 +1,501 @@
+//! Parallel corpus scanner (M2).
+//!
+//! For each file, for each offset, for each candidate length in
+//! `min_len..=max_len`: validate → canonicalize → execute on all
+//! test vectors → fingerprint → boring/too-much filter. Survivors
+//! become [`FragmentRecord`]s carrying [`Provenance`] (source path
+//! exactly as supplied, plus byte offset), are sent in per-file
+//! batches to a single writer thread, and are stored with dedup.
+
+use opcodesifter_core::canon::{canonicalize, CanonError};
+use opcodesifter_core::executor::{Executor, SimError};
+use opcodesifter_core::fingerprint::{fingerprints, is_boring, is_too_much, noop_fingerprints, Fingerprint};
+use opcodesifter_core::provenance::Provenance;
+use opcodesifter_core::validate::{validate_fragment, ValidateError};
+use opcodesifter_core::vector::{test_vectors, TestVector};
+use opcodesifter_core::Outputs;
+use opcodesifter_executor_6502::new_executor;
+use opcodesifter_store::{BatchStats, FragmentRecord, Store};
+use rayon::prelude::*;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::mpsc;
+
+#[derive(Clone, Debug)]
+pub struct ScanOptions {
+    pub db: PathBuf,
+    pub create: bool,
+    pub files: Vec<PathBuf>,
+    pub verbose: bool,
+    pub jobs: usize,
+    pub min_len: usize,
+    pub max_len: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Tallies {
+    pub considered: u64,
+    pub validated: u64,
+    pub canon_failed: u64,
+    pub exec_failed: u64,
+    pub boring: u64,
+    pub too_much: u64,
+    pub stored: u64,
+    // breakdowns for tuning (DESIGN.md §10)
+    pub illegal_opcode: u64,
+    pub overrun: u64,
+    pub branch_bad: u64,
+    pub canon_overflow: u64,
+    pub second_indirect_base: u64,
+    pub pc_escape: u64,
+    pub timeout: u64,
+    pub stack_mismatch: u64,
+    pub decimal_mode: u64,
+    pub invalid_opcode: u64,
+}
+
+impl Tallies {
+    fn add(&mut self, other: &Tallies) {
+        self.considered += other.considered;
+        self.validated += other.validated;
+        self.canon_failed += other.canon_failed;
+        self.exec_failed += other.exec_failed;
+        self.boring += other.boring;
+        self.too_much += other.too_much;
+        self.stored += other.stored;
+        self.illegal_opcode += other.illegal_opcode;
+        self.overrun += other.overrun;
+        self.branch_bad += other.branch_bad;
+        self.canon_overflow += other.canon_overflow;
+        self.second_indirect_base += other.second_indirect_base;
+        self.pc_escape += other.pc_escape;
+        self.timeout += other.timeout;
+        self.stack_mismatch += other.stack_mismatch;
+        self.decimal_mode += other.decimal_mode;
+        self.invalid_opcode += other.invalid_opcode;
+    }
+
+    pub fn print(&self) {
+        eprintln!(
+            "scan: considered={} validated={} canon_failed={} exec_failed={} boring={} too_much={} stored={}",
+            self.considered,
+            self.validated,
+            self.canon_failed,
+            self.exec_failed,
+            self.boring,
+            self.too_much,
+            self.stored
+        );
+        eprintln!(
+            "  validate: illegal={} overrun={} branch={} | canon: overflow={} 2nd-indirect={} | exec: pc_escape={} timeout={} stack={} decimal={} invalid={}",
+            self.illegal_opcode,
+            self.overrun,
+            self.branch_bad,
+            self.canon_overflow,
+            self.second_indirect_base,
+            self.pc_escape,
+            self.timeout,
+            self.stack_mismatch,
+            self.decimal_mode,
+            self.invalid_opcode
+        );
+    }
+}
+
+pub struct ScanOutcome {
+    pub tallies: Tallies,
+    pub writer: BatchStats,
+    pub file_errors: Vec<String>,
+}
+
+/// Cached outcome of executing one canonical fragment. Execution is
+/// deterministic (same canonical bytes + same vectors), so a hit
+/// only needs to clone the fingerprint — still emitting a record
+/// per occurrence so provenance is preserved for every offset.
+#[derive(Clone)]
+enum CachedOutcome {
+    Stored { fp: Fingerprint, cycles_min: u32, cycles_max: u32, n_inputs: usize },
+    Boring,
+    TooMuch,
+    ExecFailed(SimError),
+}
+
+struct FileResult {
+    source: String,
+    records: Vec<FragmentRecord>,
+    tallies: Tallies,
+    error: Option<String>,
+}
+
+/// Scan one file's bytes. Pure with respect to the DB — returns
+/// records + tallies; the writer thread does all SQL.
+fn scan_bytes(
+    source: &str,
+    bytes: &[u8],
+    vecs: &[TestVector],
+    noop: &Fingerprint,
+    min_len: usize,
+    max_len: usize,
+) -> (Vec<FragmentRecord>, Tallies) {
+    let mut executor = new_executor();
+    let mut records = Vec::new();
+    let mut t = Tallies::default();
+    // Canonical bytes -> execution outcome. Real corpora repeat the
+    // same routines constantly; without this cache we would
+    // re-emulate identical fragments thousands of times.
+    let mut cache: std::collections::HashMap<Vec<u8>, CachedOutcome> =
+        std::collections::HashMap::new();
+
+    if bytes.len() < min_len {
+        return (records, t);
+    }
+
+    for offset in 0..bytes.len() {
+        for len in min_len..=max_len {
+            let end = offset + len;
+            if end > bytes.len() {
+                break;
+            }
+            let raw = &bytes[offset..end];
+            t.considered += 1;
+
+            // 1. validate
+            match validate_fragment(raw) {
+                Ok(_) => t.validated += 1,
+                Err(ValidateError::IllegalOpcode { .. }) => {
+                    t.illegal_opcode += 1;
+                    continue;
+                }
+                Err(ValidateError::Overrun { .. }) => {
+                    t.overrun += 1;
+                    continue;
+                }
+                Err(ValidateError::BranchOutOfRange { .. } | ValidateError::BranchToSelf { .. }) => {
+                    t.branch_bad += 1;
+                    continue;
+                }
+                Err(ValidateError::Empty) => continue,
+            }
+
+            // 2. canonicalize (on a copy; raw bytes stay untouched)
+            let mut canon = raw.to_vec();
+            if let Err(e) = canonicalize(&mut canon) {
+                t.canon_failed += 1;
+                match e {
+                    CanonError::SecondIndirectBase => t.second_indirect_base += 1,
+                    _ => t.canon_overflow += 1,
+                }
+                continue;
+            }
+
+            // 3. cache lookup: identical canonical bytes were
+            // already executed (or rejected) earlier in this file.
+            if let Some(cached) = cache.get(&canon) {
+                match cached {
+                    CachedOutcome::Stored { fp, cycles_min, cycles_max, n_inputs } => {
+                        records.push(FragmentRecord {
+                            insns: canon.clone(),
+                            cycles_min: *cycles_min,
+                            cycles_max: *cycles_max,
+                            n_inputs: *n_inputs,
+                            fingerprint: fp.clone(),
+                            provenance: Provenance::new(source.to_string(), offset as u32),
+                        });
+                        t.stored += 1;
+                    }
+                    CachedOutcome::Boring => t.boring += 1,
+                    CachedOutcome::TooMuch => t.too_much += 1,
+                    CachedOutcome::ExecFailed(e) => {
+                        t.exec_failed += 1;
+                        match e {
+                            SimError::PcEscape => t.pc_escape += 1,
+                            SimError::Timeout => t.timeout += 1,
+                            SimError::StackMismatch => t.stack_mismatch += 1,
+                            SimError::DecimalMode => t.decimal_mode += 1,
+                            SimError::InvalidOpcode => t.invalid_opcode += 1,
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // 4. execute on all vectors (cache miss)
+            let mut results: Vec<Outputs> = Vec::with_capacity(vecs.len());
+            let mut exec_err: Option<SimError> = None;
+            for vec in vecs {
+                match executor.run(&canon, vec) {
+                    Ok(r) => results.push(r),
+                    Err(e) => {
+                        exec_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            if let Some(e) = exec_err {
+                t.exec_failed += 1;
+                match e {
+                    SimError::PcEscape => t.pc_escape += 1,
+                    SimError::Timeout => t.timeout += 1,
+                    SimError::StackMismatch => t.stack_mismatch += 1,
+                    SimError::DecimalMode => t.decimal_mode += 1,
+                    SimError::InvalidOpcode => t.invalid_opcode += 1,
+                }
+                cache.insert(canon.clone(), CachedOutcome::ExecFailed(e));
+                continue;
+            }
+
+            // 5. fingerprint + filters
+            let fp = fingerprints(vecs, &results);
+            if is_too_much(&fp) {
+                t.too_much += 1;
+                cache.insert(canon.clone(), CachedOutcome::TooMuch);
+                continue;
+            }
+            if is_boring(&fp, noop) {
+                t.boring += 1;
+                cache.insert(canon.clone(), CachedOutcome::Boring);
+                continue;
+            }
+
+            let cycles_min = results.iter().map(|r| r.cycles).min().unwrap_or(0);
+            let cycles_max = results.iter().map(|r| r.cycles).max().unwrap_or(0);
+            let mut input_set: HashSet<_> = HashSet::new();
+            for r in &results {
+                input_set.extend(r.inputs.iter().copied());
+            }
+            cache.insert(
+                canon.clone(),
+                CachedOutcome::Stored {
+                    fp: fp.clone(),
+                    cycles_min,
+                    cycles_max,
+                    n_inputs: input_set.len(),
+                },
+            );
+
+            let provenance = Provenance::new(source.to_string(), offset as u32);
+            records.push(FragmentRecord {
+                insns: canon,
+                cycles_min,
+                cycles_max,
+                n_inputs: input_set.len(),
+                fingerprint: fp,
+                provenance,
+            });
+            t.stored += 1;
+        }
+    }
+    (records, t)
+}
+
+pub fn scan_files(opts: &ScanOptions) -> Result<ScanOutcome, String> {
+    // Open/create the DB here so a bad path fails before any scanning.
+    {
+        let store = if opts.create {
+            Store::create(&opts.db).map_err(|e| e.to_string())?
+        } else {
+            Store::open(&opts.db).map_err(|e| e.to_string())?
+        };
+        drop(store);
+    }
+
+    let vecs = test_vectors();
+    let noop = noop_fingerprints(&vecs);
+    let (tx, rx) = mpsc::channel::<FileResult>();
+    let db_path = opts.db.clone();
+
+    // Single writer thread: owns the Store, one transaction per file.
+    let writer = std::thread::spawn(move || -> Result<BatchStats, String> {
+        let mut store = if std::path::Path::new(&db_path).exists() {
+            Store::open(&db_path).map_err(|e| e.to_string())?
+        } else {
+            Store::create(&db_path).map_err(|e| e.to_string())?
+        };
+        let mut total = BatchStats::default();
+        while let Ok(fr) = rx.recv() {
+            if fr.records.is_empty() {
+                continue;
+            }
+            let stats = store
+                .insert_batch(&fr.records)
+                .map_err(|e| e.to_string())?;
+            total.new_fragments += stats.new_fragments;
+            total.existing_fragments += stats.existing_fragments;
+            total.new_sources += stats.new_sources;
+        }
+        Ok(total)
+    });
+
+    // Rayon workers: one file per task, each with its own executor.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(opts.jobs.max(1))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let files = opts.files.clone();
+    let verbose = opts.verbose;
+    let min_len = opts.min_len;
+    let max_len = opts.max_len;
+
+    let file_results: Vec<FileResult> = pool.install(|| {
+        files
+            .par_iter()
+            .map(|path| {
+                let source = path.display().to_string();
+                let bytes = match std::fs::read(path) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        return FileResult {
+                            source,
+                            records: Vec::new(),
+                            tallies: Tallies::default(),
+                            error: Some(format!("read failed: {e}")),
+                        }
+                    }
+                };
+                let (records, tallies) = scan_bytes(&source, &bytes, &vecs, &noop, min_len, max_len);
+                if verbose {
+                    eprintln!(
+                        "#file {} bytes={} stored={} considered={}",
+                        source,
+                        bytes.len(),
+                        tallies.stored,
+                        tallies.considered
+                    );
+                }
+                FileResult { source, records, tallies, error: None }
+            })
+            .collect()
+    });
+
+    // Hand batches to the writer (in file order), then close the channel.
+    let mut outcome = ScanOutcome {
+        tallies: Tallies::default(),
+        writer: BatchStats::default(),
+        file_errors: Vec::new(),
+    };
+    for fr in file_results {
+        outcome.tallies.add(&fr.tallies);
+        if let Some(ref e) = fr.error {
+            outcome.file_errors.push(format!("{}: {}", fr.source, e));
+        }
+        let _ = tx.send(fr);
+    }
+    drop(tx);
+
+    outcome.writer = writer.join().map_err(|_| "writer thread panicked".to_string())??;
+    Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opcodesifter_store::Store;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_db() -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        std::env::temp_dir().join(format!(
+            "opcodesifter-scan-test-{}-{}.db",
+            std::process::id(),
+            n
+        ))
+    }
+
+    fn temp_file(name: &str, bytes: &[u8]) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "opcodesifter-scan-src-{}-{}",
+            std::process::id(),
+            n
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn opts(db: PathBuf, files: Vec<PathBuf>) -> ScanOptions {
+        ScanOptions {
+            db,
+            create: true,
+            files,
+            verbose: false,
+            jobs: 2,
+            min_len: 2,
+            max_len: 32,
+        }
+    }
+
+    #[test]
+    fn scan_stores_fragments_with_provenance() {
+        // LDA #$42 ; STA $20 ; INC $20 ; NOP-pad
+        let src = temp_file("sample.bin", &[0xa9, 0x42, 0x85, 0x20, 0xe6, 0x20, 0xea, 0xea]);
+        let db = temp_db();
+        let outcome = scan_files(&opts(db.clone(), vec![src.clone()])).unwrap();
+        assert!(outcome.file_errors.is_empty(), "{:?}", outcome.file_errors);
+        assert!(outcome.tallies.stored > 0);
+        assert!(outcome.writer.new_fragments > 0);
+
+        let store = Store::open(&db).unwrap();
+        assert!(store.fragment_count().unwrap() > 0);
+        // Every stored fragment must have at least one source row
+        // pointing at the file we scanned, at a valid offset.
+        let conn_count: i64 = {
+            // query via a fresh connection through Store internals is
+            // not exposed; use sources_for on id 1..=count instead.
+            // (Single-file scan: ids are contiguous from 1.)
+            store.fragment_count().unwrap()
+        };
+        let mut total_sources = 0usize;
+        for id in 1..=conn_count {
+            for (filename, offset) in store.sources_for(id).unwrap() {
+                total_sources += 1;
+                assert_eq!(filename, src.display().to_string());
+                assert!((offset as usize) < 8);
+            }
+        }
+        assert!(total_sources > 0);
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_file(&src);
+    }
+
+    #[test]
+    fn scan_missing_file_is_reported_not_fatal() {
+        let db = temp_db();
+        let missing = PathBuf::from("/nonexistent/definitely-not-here.bin");
+        let outcome = scan_files(&opts(db.clone(), vec![missing])).unwrap();
+        assert_eq!(outcome.file_errors.len(), 1);
+        assert!(outcome.file_errors[0].contains("read failed"));
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn scan_empty_file_stores_nothing() {
+        let src = temp_file("empty.bin", &[]);
+        let db = temp_db();
+        let outcome = scan_files(&opts(db.clone(), vec![src.clone()])).unwrap();
+        assert_eq!(outcome.tallies.stored, 0);
+        assert_eq!(outcome.writer.new_fragments, 0);
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_file(&src);
+    }
+
+    #[test]
+    fn rescan_is_idempotent_for_fragments_but_keeps_provenance() {
+        let src = temp_file("dup.bin", &[0xa9, 0x42, 0x85, 0x20]);
+        let db = temp_db();
+        let first = scan_files(&opts(db.clone(), vec![src.clone()])).unwrap();
+        let second = scan_files(&ScanOptions { create: false, ..opts(db.clone(), vec![src.clone()]) })
+            .unwrap();
+        assert!(first.writer.new_fragments > 0);
+        assert_eq!(second.writer.new_fragments, 0);
+        assert!(second.writer.existing_fragments > 0);
+        // Same (file, offset) already recorded: no duplicate sources.
+        assert_eq!(second.writer.new_sources, 0);
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_file(&src);
+    }
+}

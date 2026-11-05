@@ -1,0 +1,367 @@
+//! `opcodesifter` CLI.
+//!
+//! Exit codes (DESIGN.md §10): 0 ok, 1 usage/query error, 2 scan error.
+
+use clap::{Parser, Subcommand};
+use opcodesifter_cli::query::{parse_spec, run_query};
+use opcodesifter_cli::scan::{scan_files, ScanOptions};
+use opcodesifter_core::opcode::disassemble_fragment;
+use opcodesifter_store::Store;
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(name = "opcodesifter", about = "Mine 6502 corpora for reusable, behaviorally-fingerprinted snippets")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Scan corpus files into the fingerprint database.
+    Scan {
+        /// SQLite database path.
+        #[arg(long)]
+        db: PathBuf,
+        /// Create the database schema before scanning.
+        #[arg(long)]
+        create: bool,
+        /// Verbose per-file progress (stderr).
+        #[arg(short, long)]
+        verbose: bool,
+        /// Worker threads (default: rayon default = #CPUs).
+        #[arg(long)]
+        jobs: Option<usize>,
+        /// Minimum fragment length in bytes.
+        #[arg(long, default_value_t = 2)]
+        min_len: usize,
+        /// Maximum fragment length in bytes.
+        #[arg(long, default_value_t = 32)]
+        max_len: usize,
+        /// Corpus files to scan.
+        files: Vec<PathBuf>,
+    },
+    /// Query the database by function spec (JSON, DESIGN.md §9.1).
+    Query {
+        /// SQLite database path.
+        #[arg(long)]
+        db: PathBuf,
+        /// Print a disassembly of each hit.
+        #[arg(long)]
+        disasm: bool,
+        /// Maximum number of hits.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Spec JSON, e.g. '{"inputs":{"A":"reg"},"outputs":{"A":"A+1"}}'
+        spec: String,
+    },
+    /// Export clusters for optimizer consumers (JSONL, DESIGN.md §9.2).
+    Export {
+        /// SQLite database path.
+        #[arg(long)]
+        db: PathBuf,
+        /// Output .jsonl file (one object per cluster).
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Disassemble hex bytes.
+    Disasm {
+        /// Hex bytes, e.g. "a9428520" (optional 0x prefix / spaces).
+        hex: String,
+    },
+    /// List clusters with their Pareto-best member (M4).
+    Clusters {
+        /// SQLite database path.
+        #[arg(long)]
+        db: PathBuf,
+    },
+    /// Example optimizer consumer: rewrite target bytes to each
+    /// cluster's best realization (M4). In-place only.
+    Optimize {
+        /// SQLite database path.
+        #[arg(long)]
+        db: PathBuf,
+        /// Target file to rewrite (raw 6502 bytes).
+        target: PathBuf,
+        /// Write rewritten bytes here (default: report only).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Write a JSON report here (default: stdout summary).
+        #[arg(long)]
+        json: Option<PathBuf>,
+    },
+}
+
+fn hex_bytes(text: &str) -> Result<Vec<u8>, String> {
+    let cleaned: String = text
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| text.trim().strip_prefix("0X"))
+        .unwrap_or(text.trim())
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != ',')
+        .collect();
+    if cleaned.len() % 2 != 0 || !cleaned.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("\"{text}\" is not valid hex bytes"));
+    }
+    let mut out = Vec::with_capacity(cleaned.len() / 2);
+    let bytes = cleaned.as_bytes();
+    for i in (0..bytes.len()).step_by(2) {
+        let pair = std::str::from_utf8(&bytes[i..i + 2]).unwrap();
+        out.push(u8::from_str_radix(pair, 16).map_err(|_| format!("bad hex pair {pair}"))?);
+    }
+    Ok(out)
+}
+
+fn main() {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Cmd::Scan { db, create, verbose, jobs, min_len, max_len, files } => {
+            if min_len > max_len || min_len == 0 {
+                eprintln!("error: require 1 <= --min-len <= --max-len");
+                std::process::exit(2);
+            }
+            let opts = ScanOptions {
+                db,
+                create,
+                files,
+                verbose,
+                jobs: jobs.unwrap_or(0),
+                min_len,
+                max_len,
+            };
+            match scan_files(&opts) {
+                Ok(outcome) => {
+                    outcome.tallies.print();
+                    eprintln!(
+                        "writer: new_fragments={} existing={} new_sources={}",
+                        outcome.writer.new_fragments,
+                        outcome.writer.existing_fragments,
+                        outcome.writer.new_sources
+                    );
+                    for e in &outcome.file_errors {
+                        eprintln!("error: {e}");
+                    }
+                    if !outcome.file_errors.is_empty() {
+                        std::process::exit(2);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        Cmd::Query { db, disasm, limit, spec } => {
+            let spec = match parse_spec(&spec) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let store = match Store::open(&db) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            };
+            match run_query(&store, &spec, limit) {
+                Ok(hits) => {
+                    if hits.is_empty() {
+                        println!("(no hits)");
+                    }
+                    for hit in hits {
+                        let hex: String = hit.insns.iter().map(|b| format!("{b:02x}")).collect();
+                        let sources: Vec<String> = hit
+                            .sources
+                            .iter()
+                            .map(|(f, o)| format!("{f}:{o}"))
+                            .collect();
+                        println!(
+                            "id={} len={} cycles={}-{} cluster={} insns={} sources=[{}]",
+                            hit.id,
+                            hit.len,
+                            hit.cycles_min,
+                            hit.cycles_max,
+                            hit.cluster_id,
+                            hex,
+                            sources.join(", ")
+                        );
+                        if disasm {
+                            for line in disassemble_fragment(&hit.insns) {
+                                println!("  {line}");
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cmd::Export { db, out } => {
+            let store = match Store::open(&db) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            };
+            match opcodesifter_cli::export_jsonl(&store, &out) {
+                Ok(summary) => {
+                    eprintln!(
+                        "export: clusters={} members={} pareto_members={} -> {}",
+                        summary.clusters,
+                        summary.members,
+                        summary.pareto_members,
+                        out.display()
+                    );
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cmd::Clusters { db } => {
+            let store = match Store::open(&db) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            };
+            match store.export_clusters() {
+                Ok(clusters) => {
+                    for cluster in &clusters {
+                        let pareto = opcodesifter_cli::export::pareto_members(&cluster.members);
+                        let best = opcodesifter_cli::export::best_member(&pareto);
+                        let best_text = best
+                            .map(|b| format!("best=frag{} {}B/{}cy", b.fragid, b.len, b.cycles_min))
+                            .unwrap_or_else(|| "best=none".to_string());
+                        let total_freq: i64 = cluster.members.iter().map(|m| m.freq).sum();
+                        let outputs: Vec<String> =
+                            cluster.fingerprint.keys().map(|s| s.as_str()).collect();
+                        println!(
+                            "cluster={} members={} pareto={} total_freq={} outputs=[{}] {}",
+                            cluster.cluster_id,
+                            cluster.members.len(),
+                            pareto.len(),
+                            total_freq,
+                            outputs.join(","),
+                            best_text
+                        );
+                    }
+                    if clusters.is_empty() {
+                        println!("(no clusters)");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cmd::Optimize { db, target, out, json } => {
+            let store = match Store::open(&db) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let bytes = match std::fs::read(&target) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("error: {}: read failed: {e}", target.display());
+                    std::process::exit(1);
+                }
+            };
+            match opcodesifter_cli::find_opportunities(&store, &bytes) {
+                Ok(report) => {
+                    for opp in &report.opportunities {
+                        println!(
+                            "offset={} cluster={} member=frag{} {}B/{}cy -> best=frag{} {}B/{}cy saving={} freq={} applicable={}",
+                            opp.offset,
+                            opp.cluster_id,
+                            opp.member_fragid,
+                            opp.member.len(),
+                            opp.member_cycles,
+                            opp.best_fragid,
+                            opp.best.len(),
+                            opp.best_cycles,
+                            opp.saving,
+                            opp.freq,
+                            opp.applicable
+                        );
+                    }
+                    println!(
+                        "opportunities={} applied={} skipped_longer={} total_saving={} freq_weighted_saving={}",
+                        report.opportunities.len(),
+                        report.applied,
+                        report.skipped_longer,
+                        report.total_saving,
+                        report.freq_weighted_saving
+                    );
+                    if let Some(json_path) = &json {
+                        let value = serde_json::json!({
+                            "target": target.display().to_string(),
+                            "opportunities": report.opportunities.iter().map(|o| serde_json::json!({
+                                "offset": o.offset,
+                                "cluster": o.cluster_id,
+                                "member_fragid": o.member_fragid,
+                                "member": o.member,
+                                "member_cycles": o.member_cycles,
+                                "best_fragid": o.best_fragid,
+                                "best": o.best,
+                                "best_cycles": o.best_cycles,
+                                "saving": o.saving,
+                                "freq": o.freq,
+                                "applicable": o.applicable,
+                            })).collect::<Vec<_>>(),
+                            "total_saving": report.total_saving,
+                            "freq_weighted_saving": report.freq_weighted_saving,
+                            "applied": report.applied,
+                            "skipped_longer": report.skipped_longer,
+                        });
+                        let text = serde_json::to_string_pretty(&value).unwrap();
+                        if let Err(e) = std::fs::write(json_path, format!("{text}\n")) {
+                            eprintln!("error: {}: {e}", json_path.display());
+                            std::process::exit(1);
+                        }
+                    }
+                    if let Some(out_path) = &out {
+                        let rewritten = opcodesifter_cli::apply(&bytes, &report);
+                        if let Err(e) = std::fs::write(out_path, &rewritten) {
+                            eprintln!("error: {}: {e}", out_path.display());
+                            std::process::exit(1);
+                        }
+                        eprintln!("wrote {} bytes -> {}", rewritten.len(), out_path.display());
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cmd::Disasm { hex } => match hex_bytes(&hex) {
+            Ok(bytes) => {
+                if bytes.is_empty() {
+                    eprintln!("error: no bytes given");
+                    std::process::exit(1);
+                }
+                for line in disassemble_fragment(&bytes) {
+                    println!("{line}");
+                }
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        },
+    }
+}

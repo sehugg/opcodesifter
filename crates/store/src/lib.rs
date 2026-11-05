@@ -1,0 +1,553 @@
+//! SQLite store: fragments, fingerprints, and provenance.
+//!
+//! The schema (DESIGN.md §8) keys every row by provenance
+//! (`sources.fragid + filename + offset`), so provenance tracking
+//! is enforced at this layer, not just in `core`.
+//!
+//! Usage pattern (single writer): the scanner's writer thread owns
+//! one `Store` and calls [`Store::insert_batch`] once per corpus
+//! file. That method runs in one transaction, prepares statements
+//! once, and deduplicates canonical `insns` against the
+//! `fragments.insns UNIQUE` index.
+
+use opcodesifter_core::fingerprint::Fingerprint;
+use opcodesifter_core::provenance::Provenance;
+use rusqlite::{params, Connection};
+use std::fmt;
+use std::path::Path;
+
+pub const SCHEMA: &str = include_str!("schema.sql");
+
+#[derive(Debug)]
+pub enum StoreError {
+    Sqlite(rusqlite::Error),
+    MissingSchema,
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StoreError::Sqlite(e) => write!(f, "sqlite: {e}"),
+            StoreError::MissingSchema => {
+                write!(f, "database has no fragments table (run with --create first)")
+            }
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(e: rusqlite::Error) -> Self {
+        StoreError::Sqlite(e)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, StoreError>;
+
+/// One scanned fragment, ready to store. `provenance` is required —
+/// there is no way to construct a record without a source file.
+pub struct FragmentRecord {
+    /// Canonical instruction bytes.
+    pub insns: Vec<u8>,
+    pub cycles_min: u32,
+    pub cycles_max: u32,
+    pub n_inputs: usize,
+    pub fingerprint: Fingerprint,
+    pub provenance: Provenance,
+}
+
+impl FragmentRecord {
+    pub fn cluster_id(&self) -> i64 {
+        opcodesifter_core::fingerprint::cluster_id(&self.fingerprint) as i64
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BatchStats {
+    /// Fragments whose canonical bytes were new to the DB.
+    pub new_fragments: usize,
+    /// Fragments whose bytes already existed (dedup hit).
+    pub existing_fragments: usize,
+    /// Provenance rows actually inserted (new file+offset pairs).
+    pub new_sources: usize,
+}
+
+/// One fragment matching a fingerprint query, with provenance.
+pub struct FragmentHit {
+    pub id: i64,
+    pub insns: Vec<u8>,
+    pub len: i64,
+    pub cycles_min: i64,
+    pub cycles_max: i64,
+    pub n_inputs: i64,
+    pub n_outputs: i64,
+    pub cluster_id: i64,
+    /// `(filename, offset)` rows, ordered by filename/offset.
+    pub sources: Vec<(String, i64)>,
+}
+
+/// One fragment in a cluster (export view).
+pub struct ClusterMember {
+    pub fragid: i64,
+    pub insns: Vec<u8>,
+    pub len: i64,
+    pub cycles_min: i64,
+    pub cycles_max: i64,
+    pub n_inputs: i64,
+    /// `COUNT(sources)` — corpus frequency of this realization.
+    pub freq: i64,
+}
+
+/// One cluster = one fingerprint = one semantic function.
+pub struct ClusterRecord {
+    pub cluster_id: i64,
+    pub fingerprint: Fingerprint,
+    pub members: Vec<ClusterMember>,
+}
+
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    /// Open an existing database. Fails with `MissingSchema` if the
+    /// `fragments` table does not exist.
+    pub fn open(path: &Path) -> Result<Store> {
+        let conn = Connection::open(path)?;
+        Self::check_schema(&conn)?;
+        Ok(Store { conn })
+    }
+
+    /// Create a new database at `path` and apply the schema.
+    pub fn create(path: &Path) -> Result<Store> {
+        let conn = Connection::open(path)?;
+        conn.execute_batch(SCHEMA)?;
+        Self::finish_setup(&conn)?;
+        Ok(Store { conn })
+    }
+
+    /// In-memory store (tests and ephemeral queries).
+    pub fn open_in_memory() -> Result<Store> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(SCHEMA)?;
+        Self::finish_setup(&conn)?;
+        Ok(Store { conn })
+    }
+
+    fn check_schema(conn: &Connection) -> Result<()> {
+        let exists: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='fragments'",
+            [],
+            |r| r.get(0),
+        )?;
+        if exists == 0 {
+            return Err(StoreError::MissingSchema);
+        }
+        Self::finish_setup(conn)
+    }
+
+    fn finish_setup(conn: &Connection) -> Result<()> {
+        // Scan-time pragmas (DESIGN.md §7): the writer does bulk
+        // inserts in one transaction per file, so durability tuning
+        // is safe and buys a large speedup.
+        conn.execute_batch(
+            "PRAGMA journal_mode=MEMORY;
+             PRAGMA synchronous=OFF;
+             PRAGMA temp_store=MEMORY;",
+        )?;
+        Ok(())
+    }
+
+    /// Insert one record (in its own implicit transaction).
+    /// Returns `(fragid, was_new_fragment, was_new_source)`.
+    pub fn insert_record(&mut self, rec: &FragmentRecord) -> Result<(i64, bool, bool)> {
+        let stats = self.insert_batch(std::slice::from_ref(rec))?;
+        // insert_batch can't distinguish per-record, so re-derive:
+        // was_new is true iff new_fragments == 1 for a 1-record batch.
+        Ok((
+            self.last_fragid(rec)?,
+            stats.new_fragments == 1,
+            stats.new_sources == 1,
+        ))
+    }
+
+    fn last_fragid(&self, rec: &FragmentRecord) -> Result<i64> {
+        let id: i64 = self.conn.query_row(
+            "SELECT id FROM fragments WHERE insns = ?",
+            params![rec.insns],
+            |r| r.get(0),
+        )?;
+        Ok(id)
+    }
+
+    /// Insert a batch (one corpus file's worth) in a single
+    /// transaction. Statements are prepared once for the batch.
+    pub fn insert_batch(&mut self, records: &[FragmentRecord]) -> Result<BatchStats> {
+        let tx = self.conn.transaction()?;
+        let mut stats = BatchStats::default();
+        {
+            let mut select = tx.prepare_cached("SELECT id FROM fragments WHERE insns = ?")?;
+            let mut insert_frag = tx.prepare_cached(
+                "INSERT INTO fragments (insns, len, cycles_min, cycles_max, n_inputs, n_outputs, cluster_id)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )?;
+            let mut insert_source = tx.prepare_cached(
+                "INSERT OR IGNORE INTO sources (fragid, filename, offset) VALUES (?, ?, ?)",
+            )?;
+            let mut insert_print = tx.prepare_cached(
+                "INSERT OR IGNORE INTO prints (fragid, sym, vec) VALUES (?, ?, ?)",
+            )?;
+
+            for rec in records {
+                let existing: Option<i64> = select
+                    .query_row(params![rec.insns], |r| r.get(0))
+                    .optional()?;
+                let fragid = if let Some(id) = existing {
+                    stats.existing_fragments += 1;
+                    id
+                } else {
+                    stats.new_fragments += 1;
+                    insert_frag.execute(params![
+                        rec.insns,
+                        rec.insns.len() as i64,
+                        rec.cycles_min as i64,
+                        rec.cycles_max as i64,
+                        rec.n_inputs as i64,
+                        rec.fingerprint.len() as i64,
+                        rec.cluster_id(),
+                    ])?;
+                    tx.last_insert_rowid()
+                };
+
+                let n = insert_source.execute(params![
+                    fragid,
+                    rec.provenance.source,
+                    rec.provenance.offset as i64,
+                ])?;
+                if n == 1 {
+                    stats.new_sources += 1;
+                }
+
+                // Prints are only needed for new fragments; for a
+                // dedup hit they already exist (INSERT OR IGNORE
+                // keeps this correct regardless).
+                for (sym, col) in &rec.fingerprint {
+                    insert_print.execute(params![fragid, sym.as_str(), col])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(stats)
+    }
+
+    /// Number of fragment rows (test / diagnostics helper).
+    pub fn fragment_count(&self) -> Result<i64> {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM fragments", [], |r| r.get(0))?;
+        Ok(n)
+    }
+
+    /// Find fragments whose fingerprint matches `fp` on *every*
+    /// symbol (SQL intersection over `prints`, implemented as
+    /// per-symbol candidate sets intersected in Rust — `prints.vec`
+    /// is a 16-byte BLOB, so equality is exact).
+    ///
+    /// Ordered `len DESC, cycles_min ASC, id ASC` (DESIGN.md §9.1),
+    /// capped at `limit` hits (provenance is fetched only for the
+    /// returned rows). An empty fingerprint matches nothing.
+    pub fn query_by_fingerprint(
+        &self,
+        fp: &Fingerprint,
+        limit: Option<usize>,
+    ) -> Result<Vec<FragmentHit>> {
+        if fp.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut candidates: Option<std::collections::HashSet<i64>> = None;
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT fragid FROM prints WHERE sym = ? AND vec = ?")?;
+            for (sym, col) in fp {
+                let rows = stmt.query_map(params![sym.as_str(), col], |r| r.get::<_, i64>(0))?;
+                let mut set = std::collections::HashSet::new();
+                for r in rows {
+                    set.insert(r?);
+                }
+                candidates = Some(match candidates {
+                    None => set,
+                    Some(prev) => prev.intersection(&set).copied().collect(),
+                });
+                if candidates.as_ref().unwrap().is_empty() {
+                    return Ok(Vec::new());
+                }
+            }
+        }
+        let ids: Vec<i64> = candidates.unwrap().into_iter().collect();
+        // Fetch + order the matching fragments (ids are few after
+        // intersection; a placeholder list keeps this simple and
+        // avoids dynamic SQL entirely).
+        let mut hits = Vec::new();
+        {
+            let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "SELECT id, insns, len, cycles_min, cycles_max, n_inputs, n_outputs, cluster_id \
+                 FROM fragments WHERE id IN ({placeholders}) \
+                 ORDER BY len DESC, cycles_min ASC, id ASC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(ids.iter()),
+                |r| {
+                    Ok(FragmentHit {
+                        id: r.get(0)?,
+                        insns: r.get(1)?,
+                        len: r.get(2)?,
+                        cycles_min: r.get(3)?,
+                        cycles_max: r.get(4)?,
+                        n_inputs: r.get(5)?,
+                        n_outputs: r.get(6)?,
+                        cluster_id: r.get(7)?,
+                        sources: Vec::new(),
+                    })
+                },
+            )?;
+            for r in rows {
+                hits.push(r?);
+            }
+        }
+        if let Some(n) = limit {
+            hits.truncate(n);
+        }
+        for hit in &mut hits {
+            hit.sources = self.sources_for(hit.id)?;
+        }
+        Ok(hits)
+    }
+
+    /// All clusters with their member fragments and fingerprints,
+    /// for the optimizer export (DESIGN.md §9.2). `freq` is
+    /// `COUNT(sources)` — how often the fragment occurs in the
+    /// corpus. Clusters are ordered by `cluster_id`, members by
+    /// `(len, cycles_min, id)`.
+    pub fn export_clusters(&self) -> Result<Vec<ClusterRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT cluster_id, id, insns, len, cycles_min, cycles_max, n_inputs, \
+             (SELECT COUNT(*) FROM sources WHERE fragid = fragments.id) \
+             FROM fragments ORDER BY cluster_id ASC, len ASC, cycles_min ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                ClusterMember {
+                    fragid: r.get(1)?,
+                    insns: r.get(2)?,
+                    len: r.get(3)?,
+                    cycles_min: r.get(4)?,
+                    cycles_max: r.get(5)?,
+                    n_inputs: r.get(6)?,
+                    freq: r.get(7)?,
+                },
+            ))
+        })?;
+        let mut flat: Vec<(i64, ClusterMember)> = Vec::new();
+        for r in rows {
+            flat.push(r?);
+        }
+        drop(stmt);
+
+        let mut out: Vec<ClusterRecord> = Vec::new();
+        for (cluster_id, member) in flat {
+            if out.last().map(|c: &ClusterRecord| c.cluster_id) != Some(cluster_id) {
+                out.push(ClusterRecord { cluster_id, fingerprint: Fingerprint::new(), members: Vec::new() });
+            }
+            out.last_mut().unwrap().members.push(member);
+        }
+        for cluster in &mut out {
+            // All members of a cluster share one fingerprint by
+            // construction (cluster_id is its hash); load it once
+            // from the first member's prints rows.
+            let first = cluster.members[0].fragid;
+            let mut pmap = self
+                .conn
+                .prepare("SELECT sym, vec FROM prints WHERE fragid = ?")?;
+            let prows = pmap.query_map(params![first], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?;
+            for r in prows {
+                let (sym, vec) = r?;
+                if let Some(s) = opcodesifter_core::fingerprint::Symbol::parse(&sym) {
+                    cluster.fingerprint.insert(s, vec);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Record the Pareto-best fragment for a cluster (called by
+    /// the export pass; the `clusters` table is optimizer-facing,
+    /// not populated by scan — DESIGN.md §8).
+    pub fn record_cluster_best(&self, cluster_id: i64, best_fragid: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO clusters (cluster_id, best_fragid) VALUES (?, ?) \
+             ON CONFLICT(cluster_id) DO UPDATE SET best_fragid = excluded.best_fragid",
+            params![cluster_id, best_fragid],
+        )?;
+        Ok(())
+    }
+
+    /// All `(filename, offset)` provenance rows for a fragment id.
+    pub fn sources_for(&self, fragid: i64) -> Result<Vec<(String, i64)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT filename, offset FROM sources WHERE fragid = ? ORDER BY filename, offset")?;
+        let rows = stmt.query_map(params![fragid], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+}
+
+// `query_row(...).optional()` needs this trait in scope.
+use rusqlite::OptionalExtension;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opcodesifter_core::fingerprint::Symbol;
+    use opcodesifter_core::vector::test_vectors;
+    use std::collections::BTreeMap;
+
+    fn record(insns: Vec<u8>, source: &str, offset: u32) -> FragmentRecord {
+        let vecs = test_vectors();
+        let mut fp: Fingerprint = BTreeMap::new();
+        fp.insert(Symbol::A, vecs.iter().map(|v| v.registers().a).collect());
+        FragmentRecord {
+            insns,
+            cycles_min: 2,
+            cycles_max: 2,
+            n_inputs: 1,
+            fingerprint: fp,
+            provenance: Provenance::new(source, offset),
+        }
+    }
+
+    #[test]
+    fn schema_mentions_provenance() {
+        assert!(SCHEMA.contains("sources"));
+        assert!(SCHEMA.contains("filename"));
+        assert!(SCHEMA.contains("offset"));
+    }
+
+    #[test]
+    fn insert_and_dedup_with_provenance() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (id1, new1, src1) = store
+            .insert_record(&record(vec![0xa9, 0x42], "roms/game.bin", 0x10))
+            .unwrap();
+        assert!(new1 && src1);
+        assert_eq!(store.fragment_count().unwrap(), 1);
+
+        // Same canonical bytes, different file+offset: dedup hit,
+        // but provenance must be recorded as a second source row.
+        let (id2, new2, src2) = store
+            .insert_record(&record(vec![0xa9, 0x42], "roms/other.bin", 0x99))
+            .unwrap();
+        assert_eq!(id1, id2);
+        assert!(!new2 && src2);
+        assert_eq!(store.fragment_count().unwrap(), 1);
+        assert_eq!(
+            store.sources_for(id1).unwrap(),
+            vec![
+                ("roms/game.bin".to_string(), 0x10),
+                ("roms/other.bin".to_string(), 0x99)
+            ]
+        );
+    }
+
+    #[test]
+    fn same_offset_twice_is_idempotent() {
+        let mut store = Store::open_in_memory().unwrap();
+        let rec = record(vec![0xea], "a.bin", 3);
+        store.insert_record(&rec).unwrap();
+        let (_, new2, src2) = store.insert_record(&rec).unwrap();
+        assert!(!new2 && !src2);
+        assert_eq!(store.sources_for(1).unwrap().len(), 1);
+    }
+
+    fn record_with_a(insns: Vec<u8>, source: &str, offset: u32, a: u8) -> FragmentRecord {
+        let vecs = test_vectors();
+        let mut fp: Fingerprint = BTreeMap::new();
+        fp.insert(Symbol::A, vec![a; vecs.len()]);
+        FragmentRecord {
+            insns,
+            cycles_min: 2,
+            cycles_max: 2,
+            n_inputs: 1,
+            fingerprint: fp,
+            provenance: Provenance::new(source, offset),
+        }
+    }
+
+    #[test]
+    fn query_intersects_prints_and_keeps_provenance() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.insert_record(&record_with_a(vec![0xa9, 0x42], "a.bin", 0, 0x42)).unwrap();
+        store.insert_record(&record_with_a(vec![0xa9, 0x99], "b.bin", 5, 0x99)).unwrap();
+        // Same bytes as the first fragment: dedup, second source.
+        store.insert_record(&record_with_a(vec![0xa9, 0x42], "c.bin", 9, 0x42)).unwrap();
+
+        let vecs = test_vectors();
+        let mut fp: Fingerprint = BTreeMap::new();
+        fp.insert(Symbol::A, vec![0x42; vecs.len()]);
+        let hits = store.query_by_fingerprint(&fp, None).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].insns, vec![0xa9, 0x42]);
+        assert_eq!(hits[0].sources.len(), 2);
+
+        // A symbol the fragment never wrote matches nothing.
+        let mut fp2: Fingerprint = BTreeMap::new();
+        fp2.insert(Symbol::Zp(0x20), vec![0x00; vecs.len()]);
+        assert!(store.query_by_fingerprint(&fp2, None).unwrap().is_empty());
+        assert!(store.query_by_fingerprint(&Fingerprint::new(), None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn export_groups_by_cluster_with_freq() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.insert_record(&record_with_a(vec![0xa9, 0x42], "a.bin", 0, 0x42)).unwrap();
+        // Distinct bytes, identical fingerprint -> same cluster.
+        store.insert_record(&record_with_a(vec![0xa9, 0x42, 0xea], "b.bin", 3, 0x42)).unwrap();
+        store.insert_record(&record_with_a(vec![0xa9, 0x99], "a.bin", 7, 0x99)).unwrap();
+        let clusters = store.export_clusters().unwrap();
+        assert_eq!(clusters.len(), 2);
+        let big = clusters.iter().find(|c| c.members.len() == 1).unwrap();
+        assert_eq!(big.members[0].freq, 1);
+        let shared = clusters.iter().find(|c| c.members.len() == 2).unwrap();
+        assert!(shared.members.iter().all(|m| m.freq == 1));
+        assert_eq!(shared.fingerprint[&Symbol::A], vec![0x42; 16]);
+        store.record_cluster_best(shared.cluster_id, shared.members[0].fragid).unwrap();
+    }
+
+    #[test]
+    fn fingerprint_roundtrip_via_prints() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (id, _, _) = store
+            .insert_record(&record(vec![0xa9, 0x01], "a.bin", 0))
+            .unwrap();
+        let (sym, vec): (String, Vec<u8>) = store
+            .conn
+            .query_row(
+                "SELECT sym, vec FROM prints WHERE fragid = ? AND sym = 'A'",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(sym, "A");
+        assert_eq!(vec.len(), 16); // one byte per test vector
+    }
+}

@@ -1,4 +1,3 @@
-
 OpcodeSifter
 ------------
 
@@ -9,69 +8,26 @@ and this [GitHub project](https://github.com/RussellSprouts/6502-enumerator).
 
 This program builds a database of searchable machine-language routines.
 
-1. Scan a corpus of 6502 (future: Z80) code
-2. Pick out the non-looping non-illegal fragments
+1. Scan a corpus of 6502 code
+2. Pick out the legal fragments (including `RTS`-terminated routines
+   and bounded loops)
 3. Canonicalize the code, i.e. change memory addresses to predictable values
 4. Execute the code on a series of test data vectors
 5. Generate fingerprints (record the outputs)
 6. Put the results in a SQLite database
 
 You can then search the database for code fragments which meet a certain
-fingerprint.
+fingerprint, export them as clusters for optimizer consumers, or run an
+example optimizer that rewrites a target to each cluster's best
+realization.
 
-
-Searching
-=========
-
-For example, the Apple ][ has a strange frame buffer layout which requires a
-complex calcuation:
-
-~~~
-0x2000 + (scanline&7)*0x400 + ((scanline>>3) & 7)*0x80 + (scanline>>6)*0x28
-~~~
-
-This is usually done with a lookup table, but some programs calculate this
-value.
-
-We'll look for a routine which computes this value and places the result in a 16-bit
-(two-byte) zero-page address.
-Our canonicalization procedure converts zero-page addresses to $20, $21,
-$22, etc.
-So we'll look for it in $20/$21.
-
-After populating the database with a bunch of Apple II disk images, we run this command:
-
-~~~
-npm run main -- --db 6502.db --query "var A=i.get(['A']); o.write16(0x20, 0x2000 + (A&7)*0x400 + ((A>>3)&7)*0x80 + (A>>6)*0x28)" -v
-~~~
-
-This finds the following routine:
-
-~~~
-0        PHA 
-1        AND #$C0
-3        STA $20
-5        LSR 
-6        LSR 
-7        ORA $20
-9        STA $20
-b        PLA 
-c        STA $21
-e        ASL 
-f        ASL 
-10       ASL 
-11       ROL $21
-13       ASL 
-14       ROL $21
-16       ASL 
-17       ROR $20
-19       LDA $21
-1b       AND #$1F
-1d       ORA #$20
-1f       STA $21
-~~~
-
-
+> **Implementation:** this is a Rust workspace (`crates/core`,
+> `crates/executor-6502`, `crates/store`, `crates/cli`). See
+> `DESIGN.md` for the architecture, data model, and project history.
+> The original TypeScript implementation has been retired; it is
+> preserved in git history (commit `0e1720f`) for reference. The Rust
+> version is a fresh start: it does not read the old SQLite schema
+> and its query language is a typed JSON DSL, not JavaScript `eval`.
 
 Canonicalization
 ================
@@ -88,23 +44,110 @@ aaaa,x/y starts at $300/$400/$500/$600/$700
 Usage
 =====
 
-Installation:
+Build:
+
 ~~~
-npm i
+cargo build --release
+# binary: target/release/opcodesifter
 ~~~
 
-Scan a binary file:
+Scan a binary file into a new database:
+
 ~~~
-npm run main -- --scan file.bin -v
+opcodesifter scan --db 6502.db --create file.bin
 ~~~
 
-Populate a database:
+Scan more files (provenance — source filename + byte offset — is
+recorded for every fragment):
+
 ~~~
-npm run main -- --db 6502.db --create  
-npm run main -- --db 6502.db --scan *.bin
+opcodesifter scan --db 6502.db *.bin
 ~~~
 
-Query the database:
+Flags: `--min-len` (default 2), `--max-len` (default 32; raise it for
+long routines), `--jobs`, `-v`. Exit code 2 if any file fails to read.
+
+Query the database with a JSON spec (typed expressions, no `eval`):
+
 ~~~
-npm run main -- --db 6502.db --query "o.write16(0x20, i.read16(0x20)+1)"
+opcodesifter query --db 6502.db \
+  '{"inputs":{"A":"reg","z20":"mem8"},
+    "outputs":{"z20":"A + z20","C":"carry(A + z20)"}}'
 ~~~
+
+Expression language: integer literals, `+ - * / % & | ^ << >>`,
+comparisons, and the functions `carry(e)`, `carry(a,b)`, `zero(e)`,
+`negative(e)`, `low(e)`, `high(e)`, `overflow(a,b)`. Inputs are
+`A/X/Y` (`reg`), `C/Z/N/V` (`flag`), or memory (`mem8`, written
+`zXX` / `aXXXX` / `nXXXX`); every variable must be a declared input.
+Add `--disasm` to print each hit, `--limit N` to cap the results.
+Hits are ordered by length (desc) then cycles (asc).
+
+Searching
+=========
+
+For example, the Apple ][ has a strange frame buffer layout which requires a
+complex calculation:
+
+~~~
+0x2000 + (scanline&7)*0x400 + ((scanline>>3) & 7)*0x80 + (scanline>>6)*0x28
+~~~
+
+This is usually done with a lookup table, but some programs calculate this
+value. We'll look for a routine which computes this value and places the
+result in a 16-bit (two-byte) zero-page address. Our canonicalization
+converts zero-page addresses to $20, $21, $22, etc., so we'll look for it
+in $20/$21. (Note: a fragment's *first* zero-page address maps to `$20`,
+so canonical symbol names depend on order of first use.)
+
+The checked-in fixture `testdata/framebuffer.bin` contains a 105-byte
+hand-written routine computing exactly this (scanned with
+`--max-len 128`, since it exceeds the default window). Querying for it:
+
+~~~
+opcodesifter query --db fb.db --disasm \
+  '{"inputs":{"A":"reg"},
+    "outputs":{"z20":"0x2000 + (A&7)*0x400 + ((A>>3)&7)*0x80 + (A>>6)*0x28",
+               "z21":"(0x2000 + (A&7)*0x400 + ((A>>3)&7)*0x80 + (A>>6)*0x28) >> 8"}}'
+~~~
+
+finds the routine (and its 103-byte equivalent prefix, same cluster).
+
+Export & optimize
+=================
+
+Clusters group fragments by identical fingerprint (one semantic
+function). For optimizer consumers:
+
+~~~
+opcodesifter clusters --db 6502.db          # cluster list + best member
+opcodesifter export --db 6502.db --out optimizer.jsonl
+~~~
+
+`export` writes one JSON object per cluster with Pareto-optimal
+members (bytes vs cycles), `freq = COUNT(sources)`, and the
+recomputed input/output symbols.
+
+The example optimizer consumer rewrites a target file to each
+cluster's best realization (in-place only; longer realizations are
+reported, never applied):
+
+~~~
+opcodesifter optimize --db 6502.db --out rewritten.bin --json report.json target.bin
+~~~
+
+Other commands: `opcodesifter disasm a9428520` prints a disassembly
+of hex bytes.
+
+Development
+===========
+
+~~~
+cargo test --workspace     # 66 tests
+~~~
+
+Fixtures in `testdata/`: `sample.bin`, `golden.bin` (ADC/LDA math
+routines), `framebuffer.bin` (105-byte framebuffer routine),
+`rts.bin` (`RTS`-terminated routine + bounded loop). The query and
+optimize test suites scan them end-to-end (scan → query / export /
+optimize) as regression tests.

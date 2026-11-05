@@ -1,0 +1,196 @@
+//! Optimizer export (DESIGN.md §9.2): one JSON object per cluster.
+//!
+//! ```json
+//! {"cluster": 918273,
+//!  "fingerprint": {"A": [..16 bytes..], "z20": [..], "C": [..]},
+//!  "inputs": ["A", "z20"], "outputs": ["z20", "C"],
+//!  "pareto": [{"insns": [165,32,133,33], "bytes": 4, "cycles": 6, "freq": 412}] }
+//! ```
+//!
+//! `freq` is `COUNT(sources)`. Pareto members are the non-dominated
+//! realizations (bytes vs cycles_min). The `inputs` list is *not*
+//! persisted by scan (only `n_inputs` is), so it is recomputed
+//! here by executing each unique stored fragment once over the
+//! standard vectors — cheap (unique fragments only, not the whole
+//! corpus). "Inputs" means what the executor tags: memory
+//! symbols read via the bus. Register dependencies (e.g. a
+//! fragment reading A) are *not* tagged — the CPU reads registers
+//! internally — but they are visible as fingerprint variation
+//! across vectors. The Pareto-best fragment per cluster is
+//! recorded into the `clusters` table.
+
+use opcodesifter_core::executor::Executor;
+use opcodesifter_core::fingerprint::Symbol;
+use opcodesifter_core::vector::test_vectors;
+use opcodesifter_executor_6502::new_executor;
+use opcodesifter_store::{ClusterMember, Store};
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::path::Path;
+
+pub struct ExportSummary {
+    pub clusters: usize,
+    pub members: usize,
+    pub pareto_members: usize,
+}
+
+/// Non-dominated members: `m` is dominated iff another member has
+/// `<=` bytes and `<=` cycles_min with at least one strict.
+/// Duplicates in (bytes, cycles) are all kept.
+pub fn pareto_members(members: &[ClusterMember]) -> Vec<&ClusterMember> {
+    members
+        .iter()
+        .filter(|m| {
+            !members.iter().any(|o| {
+                o.fragid != m.fragid
+                    && o.len <= m.len
+                    && o.cycles_min <= m.cycles_min
+                    && (o.len < m.len || o.cycles_min < m.cycles_min)
+            })
+        })
+        .collect()
+}
+
+/// Best = fewest cycles, then fewest bytes, then lowest id.
+pub fn best_member<'a>(pareto: &[&'a ClusterMember]) -> Option<&'a ClusterMember> {
+    pareto
+        .iter()
+        .min_by_key(|m| (m.cycles_min, m.len, m.fragid))
+        .copied()
+}
+
+/// Union of input symbols across all members (re-executed).
+fn cluster_inputs(members: &[ClusterMember]) -> BTreeSet<Symbol> {
+    let vecs = test_vectors();
+    let mut exec = new_executor();
+    let mut inputs = BTreeSet::new();
+    for m in members {
+        for vec in &vecs {
+            match exec.run(&m.insns, vec) {
+                Ok(r) => inputs.extend(r.inputs),
+                Err(_) => {
+                    // Stored fragments succeeded at scan time and
+                    // execution is deterministic; this is defensive.
+                    eprintln!("warning: fragment {} failed re-execution during export", m.fragid);
+                    break;
+                }
+            }
+        }
+    }
+    inputs
+}
+
+pub fn export_jsonl(store: &Store, out_path: &Path) -> Result<ExportSummary, String> {
+    let clusters = store.export_clusters().map_err(|e| e.to_string())?;
+    let mut file = std::fs::File::create(out_path)
+        .map_err(|e| format!("cannot create {}: {e}", out_path.display()))?;
+    let mut summary = ExportSummary { clusters: clusters.len(), members: 0, pareto_members: 0 };
+
+    for cluster in &clusters {
+        summary.members += cluster.members.len();
+        let pareto = pareto_members(&cluster.members);
+        summary.pareto_members += pareto.len();
+        if let Some(best) = best_member(&pareto) {
+            store
+                .record_cluster_best(cluster.cluster_id, best.fragid)
+                .map_err(|e| e.to_string())?;
+        }
+        let inputs = cluster_inputs(&cluster.members);
+
+        let fingerprint = serde_json::Value::Object(
+            cluster
+                .fingerprint
+                .iter()
+                .map(|(sym, col)| {
+                    (
+                        sym.as_str(),
+                        serde_json::Value::Array(col.iter().map(|b| serde_json::json!(*b)).collect()),
+                    )
+                })
+                .collect(),
+        );
+        let obj = serde_json::json!({
+            "cluster": cluster.cluster_id,
+            "fingerprint": fingerprint,
+            "inputs": inputs.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+            "outputs": cluster.fingerprint.keys().map(|s| s.as_str()).collect::<Vec<_>>(),
+            "pareto": pareto.iter().map(|m| serde_json::json!({
+                "fragid": m.fragid,
+                "insns": m.insns,
+                "bytes": m.len,
+                "cycles": m.cycles_min,
+                "cycles_max": m.cycles_max,
+                "n_inputs": m.n_inputs,
+                "freq": m.freq,
+            })).collect::<Vec<_>>(),
+        });
+        writeln!(file, "{obj}").map_err(|e| format!("write failed: {e}"))?;
+    }
+    Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opcodesifter_core::provenance::Provenance;
+    use opcodesifter_core::fingerprint::Fingerprint;
+    use opcodesifter_store::FragmentRecord;
+    use std::collections::BTreeMap;
+
+    fn member(fragid: i64, len: i64, cycles: i64) -> ClusterMember {
+        ClusterMember {
+            fragid,
+            insns: vec![0xea; len as usize],
+            len,
+            cycles_min: cycles,
+            cycles_max: cycles,
+            n_inputs: 0,
+            freq: 1,
+        }
+    }
+
+    #[test]
+    fn pareto_drops_dominated() {
+        let members = vec![
+            member(1, 4, 6),  // pareto
+            member(2, 6, 8),  // dominated by 1
+            member(3, 6, 4),  // pareto (fewer cycles, more bytes)
+            member(4, 4, 6),  // tie with 1: both kept
+            member(5, 8, 4),  // dominated by 3 (more bytes, same cycles)
+        ];
+        let ids: Vec<i64> = pareto_members(&members).iter().map(|m| m.fragid).collect();
+        assert_eq!(ids, vec![1, 3, 4]);
+        assert_eq!(best_member(&pareto_members(&members)).unwrap().fragid, 3);
+    }
+
+    #[test]
+    fn export_writes_one_line_per_cluster() {
+        let mut store = Store::open_in_memory().unwrap();
+        let vecs = test_vectors();
+        let mut fp: Fingerprint = BTreeMap::new();
+        fp.insert(Symbol::A, vecs.iter().map(|v| v.registers().a).collect());
+        store
+            .insert_record(&FragmentRecord {
+                insns: vec![0xea, 0xea],
+                cycles_min: 0,
+                cycles_max: 0,
+                n_inputs: 0,
+                fingerprint: fp.clone(),
+                provenance: Provenance::new("x.bin", 0),
+            })
+            .unwrap();
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("opcodesifter-export-test-{}.jsonl", std::process::id()));
+        let summary = export_jsonl(&store, &path).unwrap();
+        assert_eq!(summary.clusters, 1);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let v: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert!(v.get("cluster").is_some());
+        assert_eq!(v["pareto"].as_array().unwrap().len(), 1);
+        assert_eq!(v["pareto"][0]["freq"], 1);
+        assert!(v["fingerprint"].get("A").is_some());
+        let _ = std::fs::remove_file(&path);
+    }
+}

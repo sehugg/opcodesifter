@@ -1,0 +1,11 @@
+[package]
+name = "opcodesifter-store"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "SQLite persistence for fragments, fingerprints, and provenance"
+
+[dependencies]
+opcodesifter-core = { path = "../core" }
+rusqlite = { version = "0.32", features = ["bundled"] }

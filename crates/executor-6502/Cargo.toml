@@ -1,0 +1,11 @@
+[package]
+name = "opcodesifter-executor-6502"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Adapter: mos6502 crate behind core::Executor"
+
+[dependencies]
+opcodesifter-core = { path = "../core" }
+mos6502 = "0.10"
