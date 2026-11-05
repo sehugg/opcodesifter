@@ -285,11 +285,7 @@ fn main() {
                     }
                     for hit in hits {
                         let hex: String = hit.insns.iter().map(|b| format!("{b:02x}")).collect();
-                        let sources: Vec<String> = hit
-                            .sources
-                            .iter()
-                            .map(|(f, o)| format!("{f}:{o}"))
-                            .collect();
+                        let sources: Vec<String> = hit.sources.clone();
                         println!(
                             "id={} len={} cycles={}-{} cluster={} insns={} sources=[{}]",
                             hit.id,

@@ -43,7 +43,7 @@ pub struct Opportunity {
     pub best_fragid: i64,
     pub best: Vec<u8>,
     pub best_cycles: i64,
-    /// Corpus frequency (`COUNT(sources)`) of the replaced member.
+    /// Distinct-file frequency (`COUNT(sources)`) of the replaced member.
     pub freq: i64,
     /// `member_cycles - best_cycles` for one occurrence.
     pub saving: i64,
@@ -229,7 +229,7 @@ mod tests {
                 cycles_max: cycles as u32,
                 n_inputs: 0,
                 fingerprint: asl_fp(),
-                provenance: Provenance::new(src, 0),
+                provenance: Provenance::new(src),
             })
             .unwrap();
     }

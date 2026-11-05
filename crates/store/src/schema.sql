@@ -10,11 +10,18 @@ CREATE TABLE IF NOT EXISTS fragments(
 );
 CREATE INDEX IF NOT EXISTS idx_fragments_len ON fragments(len DESC);
 
+-- Filenames are stored once; sources/contexts refer by id.
+CREATE TABLE IF NOT EXISTS files(
+  id INTEGER PRIMARY KEY,
+  filename TEXT NOT NULL UNIQUE
+);
+
+-- File-level provenance only: which corpus files a fragment
+-- occurs in (no per-occurrence offset).
 CREATE TABLE IF NOT EXISTS sources(
   fragid INTEGER NOT NULL REFERENCES fragments(id),
-  filename TEXT NOT NULL,
-  offset INTEGER NOT NULL,
-  PRIMARY KEY (fragid, filename, offset)
+  fileid INTEGER NOT NULL REFERENCES files(id),
+  PRIMARY KEY (fragid, fileid)
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS prints(
@@ -35,14 +42,15 @@ CREATE TABLE IF NOT EXISTS meta(
   value TEXT NOT NULL
 );
 
+-- Per-occurrence liveness (offset is the occurrence identity here).
 CREATE TABLE IF NOT EXISTS contexts(
   fragid       INTEGER NOT NULL REFERENCES fragments(id),
-  filename     TEXT NOT NULL,
+  fileid       INTEGER NOT NULL REFERENCES files(id),
   offset       INTEGER NOT NULL,
   live_syms    TEXT NOT NULL,
   live_classes TEXT NOT NULL,
   truncated    INTEGER NOT NULL,
-  PRIMARY KEY (fragid, filename, offset)
+  PRIMARY KEY (fragid, fileid, offset)
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS rules(

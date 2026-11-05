@@ -1,8 +1,8 @@
 //! SQLite store: fragments, fingerprints, and provenance.
 //!
 //! The schema (DESIGN.md §8) keys every row by provenance
-//! (`sources.fragid + filename + offset`), so provenance tracking
-//! is enforced at this layer, not just in `core`.
+//! (`sources.fragid + fileid`), so provenance tracking is
+//! enforced at this layer, not just in `core`.
 //!
 //! Usage pattern (single writer): the scanner's writer thread owns
 //! one `Store` and calls [`Store::insert_batch`] once per corpus
@@ -81,7 +81,7 @@ pub struct BatchStats {
     pub new_fragments: usize,
     /// Fragments whose bytes already existed (dedup hit).
     pub existing_fragments: usize,
-    /// Provenance rows actually inserted (new file+offset pairs).
+    /// Provenance rows actually inserted (new fragid+file pairs).
     pub new_sources: usize,
 }
 
@@ -95,8 +95,8 @@ pub struct FragmentHit {
     pub n_inputs: i64,
     pub n_outputs: i64,
     pub cluster_id: i64,
-    /// `(filename, offset)` rows, ordered by filename/offset.
-    pub sources: Vec<(String, i64)>,
+    /// Filenames this fragment occurs in, ordered by filename.
+    pub sources: Vec<String>,
 }
 
 /// One fragment in a cluster (export view).
@@ -107,7 +107,8 @@ pub struct ClusterMember {
     pub cycles_min: i64,
     pub cycles_max: i64,
     pub n_inputs: i64,
-    /// `COUNT(sources)` — corpus frequency of this realization.
+    /// `COUNT(sources)` — number of distinct corpus files this
+    /// realization occurs in.
     pub freq: i64,
 }
 
@@ -174,14 +175,18 @@ impl Store {
              PRAGMA synchronous=OFF;
              PRAGMA temp_store=MEMORY;
              CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS files(
+               id INTEGER PRIMARY KEY,
+               filename TEXT NOT NULL UNIQUE
+             );
              CREATE TABLE IF NOT EXISTS contexts(
                fragid INTEGER NOT NULL REFERENCES fragments(id),
-               filename TEXT NOT NULL,
+               fileid INTEGER NOT NULL REFERENCES files(id),
                offset INTEGER NOT NULL,
                live_syms TEXT NOT NULL,
                live_classes TEXT NOT NULL,
                truncated INTEGER NOT NULL,
-               PRIMARY KEY (fragid, filename, offset)
+               PRIMARY KEY (fragid, fileid, offset)
              ) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS rules(
                cluster_id INTEGER PRIMARY KEY,
@@ -275,9 +280,20 @@ impl Store {
                 "INSERT INTO fragments (insns, len, cycles_min, cycles_max, n_inputs, n_outputs, cluster_id)
                  VALUES (?, ?, ?, ?, ?, ?, ?)",
             )?;
-            let mut insert_source = tx.prepare_cached(
-                "INSERT OR IGNORE INTO sources (fragid, filename, offset) VALUES (?, ?, ?)",
+            let mut insert_file = tx.prepare_cached(
+                "INSERT OR IGNORE INTO files (filename) VALUES (?)",
             )?;
+            let mut select_file = tx.prepare_cached(
+                "SELECT id FROM files WHERE filename = ?",
+            )?;
+            let mut insert_source = tx.prepare_cached(
+                "INSERT OR IGNORE INTO sources (fragid, fileid) VALUES (?, ?)",
+            )?;
+            // Filenames repeat across a whole batch (one file per
+            // batch from the scanner): resolve each to its files.id
+            // once instead of inserting/selecting per record.
+            let mut file_ids: std::collections::HashMap<String, i64> =
+                std::collections::HashMap::new();
             let mut insert_print = tx.prepare_cached(
                 "INSERT OR IGNORE INTO prints (fragid, sym, vec) VALUES (?, ?, ?)",
             )?;
@@ -303,11 +319,17 @@ impl Store {
                     tx.last_insert_rowid()
                 };
 
-                let n = insert_source.execute(params![
-                    fragid,
-                    rec.provenance.source,
-                    rec.provenance.offset as i64,
-                ])?;
+                let fileid = match file_ids.get(&rec.provenance.source) {
+                    Some(&id) => id,
+                    None => {
+                        insert_file.execute(params![rec.provenance.source])?;
+                        let id: i64 = select_file
+                            .query_row(params![rec.provenance.source], |r| r.get(0))?;
+                        file_ids.insert(rec.provenance.source.clone(), id);
+                        id
+                    }
+                };
+                let n = insert_source.execute(params![fragid, fileid])?;
                 if n == 1 {
                     stats.new_sources += 1;
                 }
@@ -409,8 +431,8 @@ impl Store {
 
     /// All clusters with their member fragments and fingerprints,
     /// for the optimizer export (DESIGN.md §9.2). `freq` is
-    /// `COUNT(sources)` — how often the fragment occurs in the
-    /// corpus. Clusters are ordered by `cluster_id`, members by
+    /// `COUNT(sources)` — number of distinct corpus files the
+    /// fragment occurs in. Clusters are ordered by `cluster_id`, members by
     /// `(len, cycles_min, id)`.
     pub fn export_clusters(&self) -> Result<Vec<ClusterRecord>> {
         let mut stmt = self.conn.prepare(
@@ -482,12 +504,13 @@ impl Store {
         Ok(())
     }
 
-    /// All `(filename, offset)` provenance rows for a fragment id.
-    pub fn sources_for(&self, fragid: i64) -> Result<Vec<(String, i64)>> {
+    /// All filenames a fragment occurs in, ordered by filename.
+    pub fn sources_for(&self, fragid: i64) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare(
-            "SELECT filename, offset FROM sources WHERE fragid = ? ORDER BY filename, offset",
+            "SELECT f.filename FROM sources s JOIN files f ON f.id = s.fileid \
+             WHERE s.fragid = ? ORDER BY f.filename",
         )?;
-        let rows = stmt.query_map(params![fragid], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let rows = stmt.query_map(params![fragid], |r| Ok(r.get::<_, String>(0)?))?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -495,16 +518,18 @@ impl Store {
         Ok(out)
     }
 
-    /// All fragment occurrences for the liveness pass:
-    /// `(fragid, fragment_len, filename, offset)`, ordered by
-    /// filename so the pass can read each corpus file once.
-    pub fn all_sources(&self) -> Result<Vec<(i64, i64, String, i64)>> {
+    /// All `(fragid, insns, filename)` provenance rows for the
+    /// liveness pass, ordered by filename so the pass can read
+    /// each corpus file once. No offset is stored: occurrences
+    /// are recovered by searching the file for `insns`.
+    pub fn all_sources(&self) -> Result<Vec<(i64, Vec<u8>, String)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT f.id, f.len, s.filename, s.offset \
+            "SELECT f.id, f.insns, fl.filename \
              FROM sources s JOIN fragments f ON f.id = s.fragid \
-             ORDER BY s.filename, s.offset, s.fragid",
+             JOIN files fl ON fl.id = s.fileid \
+             ORDER BY fl.filename, s.fragid",
         )?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -518,14 +543,32 @@ impl Store {
     pub fn insert_contexts(&mut self, records: &[ContextRecord]) -> Result<usize> {
         let tx = self.conn.transaction()?;
         let mut stmt = tx.prepare(
-            "INSERT OR REPLACE INTO contexts (fragid, filename, offset, live_syms, live_classes, truncated) \
+            "INSERT OR REPLACE INTO contexts (fragid, fileid, offset, live_syms, live_classes, truncated) \
              VALUES (?, ?, ?, ?, ?, ?)",
         )?;
+        let mut insert_file = tx.prepare(
+            "INSERT OR IGNORE INTO files (filename) VALUES (?)",
+        )?;
+        let mut select_file = tx.prepare(
+            "SELECT id FROM files WHERE filename = ?",
+        )?;
+        let mut file_ids: std::collections::HashMap<String, i64> =
+            std::collections::HashMap::new();
         let mut n = 0usize;
         for rec in records {
+            let fileid = match file_ids.get(&rec.filename) {
+                Some(&id) => id,
+                None => {
+                    insert_file.execute(params![rec.filename])?;
+                    let id: i64 =
+                        select_file.query_row(params![rec.filename], |r| r.get(0))?;
+                    file_ids.insert(rec.filename.clone(), id);
+                    id
+                }
+            };
             stmt.execute(params![
                 rec.fragid,
-                rec.filename,
+                fileid,
                 rec.offset,
                 encode_syms(&rec.live_syms),
                 encode_classes(&rec.live_classes),
@@ -534,6 +577,8 @@ impl Store {
             n += 1;
         }
         drop(stmt);
+        drop(insert_file);
+        drop(select_file);
         tx.commit()?;
         Ok(n)
     }
@@ -552,8 +597,9 @@ impl Store {
         }
         let placeholders = fragids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         let sql = format!(
-            "SELECT fragid, filename, offset, live_syms, live_classes, truncated \
-             FROM contexts WHERE fragid IN ({placeholders}) ORDER BY fragid, filename, offset"
+            "SELECT c.fragid, f.filename, c.offset, c.live_syms, c.live_classes, c.truncated \
+             FROM contexts c JOIN files f ON f.id = c.fileid \
+             WHERE c.fragid IN ({placeholders}) ORDER BY c.fragid, f.filename, c.offset"
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(fragids.iter()), |r| {
@@ -709,7 +755,7 @@ mod tests {
     use opcodesifter_core::vector::test_vectors;
     use std::collections::BTreeMap;
 
-    fn record(insns: Vec<u8>, source: &str, offset: u32) -> FragmentRecord {
+    fn record(insns: Vec<u8>, source: &str) -> FragmentRecord {
         let vecs = test_vectors();
         let mut fp: Fingerprint = BTreeMap::new();
         fp.insert(Symbol::A, vecs.iter().map(|v| v.registers().a).collect());
@@ -719,15 +765,16 @@ mod tests {
             cycles_max: 2,
             n_inputs: 1,
             fingerprint: fp,
-            provenance: Provenance::new(source, offset),
+            provenance: Provenance::new(source),
         }
     }
 
     #[test]
     fn schema_mentions_provenance() {
         assert!(SCHEMA.contains("sources"));
+        assert!(SCHEMA.contains("files"));
+        assert!(SCHEMA.contains("fileid"));
         assert!(SCHEMA.contains("filename"));
-        assert!(SCHEMA.contains("offset"));
     }
 
     #[test]
@@ -745,39 +792,36 @@ mod tests {
     fn insert_and_dedup_with_provenance() {
         let mut store = Store::open_in_memory().unwrap();
         let (id1, new1, src1) = store
-            .insert_record(&record(vec![0xa9, 0x42], "roms/game.bin", 0x10))
+            .insert_record(&record(vec![0xa9, 0x42], "roms/game.bin"))
             .unwrap();
         assert!(new1 && src1);
         assert_eq!(store.fragment_count().unwrap(), 1);
 
-        // Same canonical bytes, different file+offset: dedup hit,
-        // but provenance must be recorded as a second source row.
+        // Same canonical bytes, different file: dedup hit, but
+        // provenance must be recorded as a second source row.
         let (id2, new2, src2) = store
-            .insert_record(&record(vec![0xa9, 0x42], "roms/other.bin", 0x99))
+            .insert_record(&record(vec![0xa9, 0x42], "roms/other.bin"))
             .unwrap();
         assert_eq!(id1, id2);
         assert!(!new2 && src2);
         assert_eq!(store.fragment_count().unwrap(), 1);
         assert_eq!(
             store.sources_for(id1).unwrap(),
-            vec![
-                ("roms/game.bin".to_string(), 0x10),
-                ("roms/other.bin".to_string(), 0x99)
-            ]
+            vec!["roms/game.bin".to_string(), "roms/other.bin".to_string()]
         );
     }
 
     #[test]
-    fn same_offset_twice_is_idempotent() {
+    fn same_file_twice_is_idempotent() {
         let mut store = Store::open_in_memory().unwrap();
-        let rec = record(vec![0xea], "a.bin", 3);
+        let rec = record(vec![0xea], "a.bin");
         store.insert_record(&rec).unwrap();
         let (_, new2, src2) = store.insert_record(&rec).unwrap();
         assert!(!new2 && !src2);
         assert_eq!(store.sources_for(1).unwrap().len(), 1);
     }
 
-    fn record_with_a(insns: Vec<u8>, source: &str, offset: u32, a: u8) -> FragmentRecord {
+    fn record_with_a(insns: Vec<u8>, source: &str, a: u8) -> FragmentRecord {
         let vecs = test_vectors();
         let mut fp: Fingerprint = BTreeMap::new();
         fp.insert(Symbol::A, vec![a; vecs.len()]);
@@ -787,7 +831,7 @@ mod tests {
             cycles_max: 2,
             n_inputs: 1,
             fingerprint: fp,
-            provenance: Provenance::new(source, offset),
+            provenance: Provenance::new(source),
         }
     }
 
@@ -795,14 +839,14 @@ mod tests {
     fn query_intersects_prints_and_keeps_provenance() {
         let mut store = Store::open_in_memory().unwrap();
         store
-            .insert_record(&record_with_a(vec![0xa9, 0x42], "a.bin", 0, 0x42))
+            .insert_record(&record_with_a(vec![0xa9, 0x42], "a.bin", 0x42))
             .unwrap();
         store
-            .insert_record(&record_with_a(vec![0xa9, 0x99], "b.bin", 5, 0x99))
+            .insert_record(&record_with_a(vec![0xa9, 0x99], "b.bin", 0x99))
             .unwrap();
         // Same bytes as the first fragment: dedup, second source.
         store
-            .insert_record(&record_with_a(vec![0xa9, 0x42], "c.bin", 9, 0x42))
+            .insert_record(&record_with_a(vec![0xa9, 0x42], "c.bin", 0x42))
             .unwrap();
 
         let vecs = test_vectors();
@@ -827,14 +871,14 @@ mod tests {
     fn export_groups_by_cluster_with_freq() {
         let mut store = Store::open_in_memory().unwrap();
         store
-            .insert_record(&record_with_a(vec![0xa9, 0x42], "a.bin", 0, 0x42))
+            .insert_record(&record_with_a(vec![0xa9, 0x42], "a.bin", 0x42))
             .unwrap();
         // Distinct bytes, identical fingerprint -> same cluster.
         store
-            .insert_record(&record_with_a(vec![0xa9, 0x42, 0xea], "b.bin", 3, 0x42))
+            .insert_record(&record_with_a(vec![0xa9, 0x42, 0xea], "b.bin", 0x42))
             .unwrap();
         store
-            .insert_record(&record_with_a(vec![0xa9, 0x99], "a.bin", 7, 0x99))
+            .insert_record(&record_with_a(vec![0xa9, 0x99], "a.bin", 0x99))
             .unwrap();
         let clusters = store.export_clusters().unwrap();
         assert_eq!(clusters.len(), 2);
@@ -852,7 +896,7 @@ mod tests {
     fn contexts_roundtrip() {
         let mut store = Store::open_in_memory().unwrap();
         let (id, _, _) = store
-            .insert_record(&record(vec![0xa9, 0x01], "a.bin", 0))
+            .insert_record(&record(vec![0xa9, 0x01], "a.bin"))
             .unwrap();
         store
             .insert_contexts(&[ContextRecord {
@@ -870,9 +914,9 @@ mod tests {
         assert_eq!(ctxs[0].live_syms, vec![Symbol::A, Symbol::Zp(0x20)]);
         assert_eq!(ctxs[0].live_classes, vec![LiveClass::Indexed(0x03)]);
         assert!(ctxs[0].truncated);
-        // all_sources carries the fragment length for the pass.
+        // all_sources carries the fragment bytes for the pass.
         let srcs = store.all_sources().unwrap();
-        assert_eq!(srcs, vec![(id, 2, "a.bin".to_string(), 0)]);
+        assert_eq!(srcs, vec![(id, vec![0xa9, 0x01], "a.bin".to_string())]);
         // Rerun is idempotent (INSERT OR REPLACE).
         store
             .insert_contexts(&[ContextRecord {
@@ -893,7 +937,7 @@ mod tests {
     fn fingerprint_roundtrip_via_prints() {
         let mut store = Store::open_in_memory().unwrap();
         let (id, _, _) = store
-            .insert_record(&record(vec![0xa9, 0x01], "a.bin", 0))
+            .insert_record(&record(vec![0xa9, 0x01], "a.bin"))
             .unwrap();
         let (sym, vec): (String, Vec<u8>) = store
             .conn

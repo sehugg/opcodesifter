@@ -6,14 +6,14 @@
 //!
 //! - the scanner cannot accidentally drop it,
 //! - fingerprint/store code keys rows by it (`sources` table PK),
-//! - hits returned by a query can always be traced back to
-//!   `(source file, offset)` for inspection and licensing.
+//! - hits returned by a query can always be traced back to the
+//!   source file for inspection and licensing.
 //!
 //! `source` is the path exactly as supplied to the scanner
 //! (relative or absolute, as the user passed it) — we never reduce
 //! it to a bare basename, so two files with the same name in
-//! different directories stay distinguishable. `offset` is the byte
-//! offset of the fragment start within that file.
+//! different directories stay distinguishable. Per-occurrence
+//! byte offsets are not retained: provenance is file-level.
 
 use std::fmt;
 
@@ -21,19 +21,17 @@ use std::fmt;
 pub struct Provenance {
     /// Path of the corpus file as supplied to the scanner.
     pub source: String,
-    /// Byte offset of the fragment start within `source`.
-    pub offset: u32,
 }
 
 impl Provenance {
-    pub fn new(source: impl Into<String>, offset: u32) -> Self {
-        Provenance { source: source.into(), offset }
+    pub fn new(source: impl Into<String>) -> Self {
+        Provenance { source: source.into() }
     }
 }
 
 impl fmt::Display for Provenance {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}+0x{:x}", self.source, self.offset)
+        write!(f, "{}", self.source)
     }
 }
 
@@ -59,17 +57,16 @@ mod tests {
 
     #[test]
     fn provenance_display_and_eq() {
-        let p = Provenance::new("roms/game.bin", 0x1234);
-        assert_eq!(p.to_string(), "roms/game.bin+0x1234");
-        assert_eq!(p, Provenance::new("roms/game.bin", 0x1234));
+        let p = Provenance::new("roms/game.bin");
+        assert_eq!(p.to_string(), "roms/game.bin");
+        assert_eq!(p, Provenance::new("roms/game.bin"));
         // Same basename, different directory: distinct provenance.
-        assert_ne!(p, Provenance::new("other/game.bin", 0x1234));
+        assert_ne!(p, Provenance::new("other/game.bin"));
     }
 
     #[test]
     fn located_fragment_keeps_provenance() {
-        let f = LocatedFragment::new(vec![0xea], Provenance::new("a.bin", 7));
-        assert_eq!(f.provenance.offset, 7);
+        let f = LocatedFragment::new(vec![0xea], Provenance::new("a.bin"));
         assert_eq!(f.provenance.source, "a.bin");
     }
 }

@@ -295,7 +295,7 @@ mod tests {
                 cycles_max: 0,
                 n_inputs: 0,
                 fingerprint: fp.clone(),
-                provenance: Provenance::new("x.bin", 0),
+                provenance: Provenance::new("x.bin"),
             })
             .unwrap();
         let dir = std::env::temp_dir();
@@ -333,7 +333,7 @@ mod tests {
                 cycles_max: 0,
                 n_inputs: 0,
                 fingerprint: fp,
-                provenance: Provenance::new("x.bin", 0),
+                provenance: Provenance::new("x.bin"),
             })
             .unwrap();
         // Two more occurrences of the same fragment (same canonical
@@ -345,7 +345,7 @@ mod tests {
                 cycles_max: 0,
                 n_inputs: 0,
                 fingerprint: Fingerprint::new(),
-                provenance: Provenance::new("x.bin", 1),
+                provenance: Provenance::new("x.bin"),
             })
             .unwrap();
         store
@@ -398,7 +398,7 @@ mod tests {
                 cycles_max: 0,
                 n_inputs: 0,
                 fingerprint: fp.clone(),
-                provenance: Provenance::new("x.bin", 0),
+                provenance: Provenance::new("x.bin"),
             })
             .unwrap();
         let cid = opcodesifter_core::cluster_id(&fp) as i64;
@@ -422,7 +422,7 @@ mod tests {
                 cycles_max: 0,
                 n_inputs: 0,
                 fingerprint: fp2,
-                provenance: Provenance::new("x.bin", 2),
+                provenance: Provenance::new("x.bin"),
             })
             .unwrap();
         let dir = std::env::temp_dir();

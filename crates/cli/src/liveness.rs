@@ -7,11 +7,21 @@
 //! and writes one row per occurrence. It is idempotent —
 //! rerunning replaces rows (`INSERT OR REPLACE`).
 //!
+//! `sources` stores file-level provenance only (no offsets), so
+//! occurrences are recovered by re-canonicalizing candidate
+//! windows of the file (same validate → canonicalize pipeline
+//! as the scanner) and keeping those whose canonical form
+//! equals the stored fragment bytes. This recovers exactly
+//! the occurrences the scanner found, at the cost of redoing
+//! that canonicalization work in this pass.
+//!
 //! Corpus files that cannot be read are reported, not fatal:
 //! their occurrences are skipped and tallied.
 
+use opcodesifter_core::canon::canonicalize_for;
 use opcodesifter_core::liveness::live_out;
 use opcodesifter_core::opcode::CpuVariant;
+use opcodesifter_core::validate::validate_fragment_for;
 use opcodesifter_store::{ContextRecord, Store};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
@@ -37,12 +47,12 @@ pub fn run_liveness(db_path: &Path, jobs: Option<usize>) -> Result<LivenessRepor
     if rows.is_empty() {
         return Ok(LivenessReport { computed: 0, truncated: 0, file_errors: Vec::new() });
     }
-    // Group occurrences by filename so each file is read once.
-    let mut by_file: BTreeMap<String, Vec<(i64, i64, i64)>> = BTreeMap::new();
-    for (fragid, len, filename, offset) in rows {
-        by_file.entry(filename).or_default().push((fragid, len, offset));
+    // Group fragments by filename so each file is read once.
+    let mut by_file: BTreeMap<String, Vec<(i64, Vec<u8>)>> = BTreeMap::new();
+    for (fragid, insns, filename) in rows {
+        by_file.entry(filename).or_default().push((fragid, insns));
     }
-    let files: Vec<(String, Vec<(i64, i64, i64)>)> = by_file.into_iter().collect();
+    let files: Vec<(String, Vec<(i64, Vec<u8>)>)> = by_file.into_iter().collect();
 
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(jobs.unwrap_or(0).max(1))
@@ -73,32 +83,46 @@ pub fn run_liveness(db_path: &Path, jobs: Option<usize>) -> Result<LivenessRepor
 
 fn compute_file(
     filename: &str,
-    occs: &[(i64, i64, i64)],
+    occs: &[(i64, Vec<u8>)],
     variant: CpuVariant,
 ) -> (Vec<ContextRecord>, Option<String>) {
     let bytes = match std::fs::read(filename) {
         Ok(b) => b,
         Err(e) => return (Vec::new(), Some(format!("{filename}: read failed: {e}"))),
     };
-    let mut out: Vec<ContextRecord> = Vec::with_capacity(occs.len());
-    for (fragid, len, offset) in occs {
-        let off = *offset as usize;
-        let len = *len as usize;
-        let end = off.saturating_add(len);
-        if end > bytes.len() {
-            // Provenance should always be in-bounds; skip
-            // defensively rather than panicking.
+    let mut out: Vec<ContextRecord> = Vec::new();
+    for (fragid, insns) in occs {
+        if insns.is_empty() || insns.len() > bytes.len() {
             continue;
         }
-        let live = live_out(variant, &bytes[off..end], &bytes[end..]);
-        out.push(ContextRecord {
-            fragid: *fragid,
-            filename: filename.to_string(),
-            offset: *offset,
-            live_syms: live.syms.into_iter().collect(),
-            live_classes: live.classes.into_iter().collect(),
-            truncated: live.truncated,
-        });
+        // Recover every (possibly overlapping) occurrence: a
+        // window is an occurrence iff validate + canonicalize
+        // maps it to the stored canonical bytes (the scanner's
+        // own pipeline). The opcode byte is never rewritten,
+        // so only windows starting with it are candidates.
+        for off in 0..=bytes.len() - insns.len() {
+            if bytes[off] != insns[0] {
+                continue;
+            }
+            let end = off + insns.len();
+            let raw = &bytes[off..end];
+            if validate_fragment_for(variant, raw).is_err() {
+                continue;
+            }
+            let mut canon = raw.to_vec();
+            if canonicalize_for(variant, &mut canon).is_err() || canon != *insns {
+                continue;
+            }
+            let live = live_out(variant, raw, &bytes[end..]);
+            out.push(ContextRecord {
+                fragid: *fragid,
+                filename: filename.to_string(),
+                offset: off as i64,
+                live_syms: live.syms.into_iter().collect(),
+                live_classes: live.classes.into_iter().collect(),
+                truncated: live.truncated,
+            });
+        }
     }
     (out, None)
 }
@@ -131,7 +155,7 @@ mod tests {
                 cycles_max: 5,
                 n_inputs: 0,
                 fingerprint: fp,
-                provenance: Provenance::new(corpus.to_str().unwrap(), 0),
+                provenance: Provenance::new(corpus.to_str().unwrap()),
             })
             .unwrap();
         drop(store);

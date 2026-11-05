@@ -130,7 +130,8 @@ pub fn run_query(
 /// at least one of its sources has a non-truncated context
 /// covering all `requested` symbols (concrete symbols or a
 /// covering data-dependent class). Each kept hit's `sources`
-/// are narrowed to the covering, non-truncated occurrences.
+/// are narrowed to the files with a covering, non-truncated
+/// context (sources are file-level; contexts are per-occurrence).
 ///
 /// Errors if the database has no `contexts` rows at all (run
 /// the `liveness` pass first).
@@ -155,7 +156,7 @@ pub fn apply_live_out(
     let mut out = Vec::new();
     for mut hit in hits {
         let Some(ctxs) = by_frag.get(&hit.id) else { continue };
-        let live_set: BTreeSet<(String, i64)> = ctxs
+        let live_set: BTreeSet<String> = ctxs
             .iter()
             .filter(|c| {
                 !c.truncated
@@ -164,7 +165,7 @@ pub fn apply_live_out(
                             || c.live_classes.iter().any(|cl| cl.covers(*sym))
                     })
             })
-            .map(|c| (c.filename.clone(), c.offset))
+            .map(|c| c.filename.clone())
             .collect();
         if live_set.is_empty() {
             continue;
@@ -703,9 +704,9 @@ mod tests {
             "ADC $20;STA $20 must be a hit: {:?}",
             hits.iter().map(|h| &h.insns).collect::<Vec<_>>()
         );
-        // Provenance survives to the hit: ADC routine starts at offset 0.
+        // Provenance survives to the hit: ADC routine comes from this file.
         let adc = hits.iter().find(|h| h.insns == vec![0x18, 0x65, 0x20, 0x85, 0x20]).unwrap();
-        assert!(adc.sources.iter().any(|(f, o)| f == &src_name && *o == 0));
+        assert!(adc.sources.iter().any(|f| f == &src_name));
         // Ordered len DESC: longest hits first.
         for w in hits.windows(2) {
             assert!(w[0].len >= w[1].len);
@@ -806,7 +807,7 @@ mod tests {
         let hits = run_query(&store, &spec, Some(5)).unwrap();
         assert!(!hits.is_empty(), "framebuffer routine must be found");
         assert!(hits[0].len >= 100, "longest hit should be the whole routine");
-        assert!(hits[0].sources.iter().any(|(_, o)| *o == 0));
+        assert!(!hits[0].sources.is_empty());
         // Spot-check the spec fingerprint against the formula for
         // the 5 constant vectors (A = 00, 01, 80, FE, FF).
         let vecs = test_vectors();
@@ -861,7 +862,7 @@ mod tests {
         );
         let inc_rts = hits.iter().find(|h| h.insns == vec![0xe6, 0x20, 0x60]).unwrap();
         assert_eq!(inc_rts.cycles_min, 11); // INC 5 + RTS 6
-        assert!(inc_rts.sources.iter().any(|(_, o)| *o == 0));
+        assert!(!inc_rts.sources.is_empty());
 
         // The internally bounded loop is stored with its exact
         // cycle count (LDX 2 + 3*(5+2+3) + (5+2+2) = 41).
@@ -895,7 +896,7 @@ mod tests {
                 cycles_max: 2,
                 n_inputs: 0,
                 fingerprint: fp,
-                provenance: Provenance::new("x.bin", 0),
+                provenance: Provenance::new("x.bin"),
             })
             .unwrap();
         let hit = FragmentHit {
@@ -907,7 +908,7 @@ mod tests {
             n_inputs: 0,
             n_outputs: 1,
             cluster_id: 0,
-            sources: vec![("x.bin".to_string(), 0), ("x.bin".to_string(), 5)],
+            sources: vec!["x.bin".to_string()],
         };
         // Two occurrences: one truncated (lower bound — never
         // sufficient), one with A live.
@@ -938,7 +939,7 @@ mod tests {
         // only that source.
         let out = apply_live_out(&store, vec![clone_hit(&hit)], &[Symbol::Zp(0x21)]).unwrap();
         assert_eq!(out.len(), 1);
-        assert_eq!(out[0].sources, vec![("x.bin".to_string(), 5)]);
+        assert_eq!(out[0].sources, vec!["x.bin".to_string()]);
         // A class covers concrete symbols in its range: replace
         // the covering context with an Indexed class entry.
         store
@@ -974,7 +975,7 @@ mod tests {
                 cycles_max: 2,
                 n_inputs: 0,
                 fingerprint: Fingerprint::new(),
-                provenance: Provenance::new("y.bin", 0),
+                provenance: Provenance::new("y.bin"),
             })
             .unwrap();
         let bare = FragmentHit {
@@ -986,7 +987,7 @@ mod tests {
             n_inputs: 0,
             n_outputs: 0,
             cluster_id: 0,
-            sources: vec![("y.bin".to_string(), 0)],
+            sources: vec!["y.bin".to_string()],
         };
         let err = match apply_live_out(&store2, vec![bare], &[Symbol::A]) {
             Ok(_) => panic!("expected error"),

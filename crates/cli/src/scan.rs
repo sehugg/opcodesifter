@@ -4,7 +4,7 @@
 //! `min_len..=max_len`: validate → canonicalize → execute on all
 //! test vectors → fingerprint → boring/too-much filter. Survivors
 //! become [`FragmentRecord`]s carrying [`Provenance`] (source path
-//! exactly as supplied, plus byte offset), are sent in per-file
+//! exactly as supplied), are sent in per-file
 //! batches to a single writer thread, and are stored with dedup.
 
 use opcodesifter_core::canon::{canonicalize_for, CanonError};
@@ -119,7 +119,7 @@ pub struct ScanOutcome {
 /// Cached outcome of executing one canonical fragment. Execution is
 /// deterministic (same canonical bytes + same vectors), so a hit
 /// only needs to clone the fingerprint — still emitting a record
-/// per occurrence so provenance is preserved for every offset.
+/// per occurrence so provenance is preserved for every file.
 #[derive(Clone)]
 enum CachedOutcome {
     Stored { fp: Fingerprint, cycles_min: u32, cycles_max: u32, n_inputs: usize },
@@ -216,7 +216,7 @@ fn scan_bytes(
                             cycles_max: *cycles_max,
                             n_inputs: *n_inputs,
                             fingerprint: fp.clone(),
-                            provenance: Provenance::new(source.to_string(), offset as u32),
+                            provenance: Provenance::new(source.to_string()),
                         });
                         t.stored += 1;
                     }
@@ -290,7 +290,7 @@ fn scan_bytes(
                 },
             );
 
-            let provenance = Provenance::new(source.to_string(), offset as u32);
+            let provenance = Provenance::new(source.to_string());
             records.push(FragmentRecord {
                 insns: canon,
                 cycles_min,
@@ -504,7 +504,7 @@ mod tests {
         assert!(outcome.file_errors.is_empty());
         let store = Store::open(&db).unwrap();
         assert_eq!(store.db_variant().unwrap(), "65c02");
-        // INC A; STA $20 was stored with provenance at offset 0.
+        // INC A; STA $20 was stored with provenance from this file.
         let frags = store.export_clusters().unwrap();
         let found = frags.iter().flat_map(|c| &c.members).any(|m| m.insns == vec![0x1a, 0x85, 0x20]);
         assert!(found, "INC A; STA $20 must be stored under 65c02");
@@ -604,7 +604,7 @@ mod tests {
         let store = Store::open(&db).unwrap();
         assert!(store.fragment_count().unwrap() > 0);
         // Every stored fragment must have at least one source row
-        // pointing at the file we scanned, at a valid offset.
+        // pointing at the file we scanned.
         let conn_count: i64 = {
             // query via a fresh connection through Store internals is
             // not exposed; use sources_for on id 1..=count instead.
@@ -613,10 +613,9 @@ mod tests {
         };
         let mut total_sources = 0usize;
         for id in 1..=conn_count {
-            for (filename, offset) in store.sources_for(id).unwrap() {
+            for filename in store.sources_for(id).unwrap() {
                 total_sources += 1;
                 assert_eq!(filename, src.display().to_string());
-                assert!((offset as usize) < 8);
             }
         }
         assert!(total_sources > 0);
@@ -655,7 +654,7 @@ mod tests {
         assert!(first.writer.new_fragments > 0);
         assert_eq!(second.writer.new_fragments, 0);
         assert!(second.writer.existing_fragments > 0);
-        // Same (file, offset) already recorded: no duplicate sources.
+        // Same file already recorded: no duplicate sources.
         assert_eq!(second.writer.new_sources, 0);
         let _ = std::fs::remove_file(&db);
         let _ = std::fs::remove_file(&src);
