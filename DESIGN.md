@@ -551,7 +551,8 @@ fragments matches hand-computed outputs/cycles.
 **M2 — Scan + store.** ✅ (implemented)
 `store` crate, `cli scan` with rayon + single-writer channel, reject
 tallies. Exit criterion: scanning `testdata/` produces the checked-in
-expected DB rows; scan of a few MB of corpus completes in seconds.
+expected DB rows; scan of a few MB of corpus completes in seconds
+(see the decode-first Phase-2 item below for measured numbers).
 
 M2 implementation notes:
 - Per-worker **canonical→outcome cache**: execution is deterministic

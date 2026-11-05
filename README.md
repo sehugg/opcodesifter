@@ -71,8 +71,11 @@ set (`v2-structured`, 16 vectors: 5 constants, 4 structured patterns,
 3 seeded random, 4 adversarial register seeds); scanning with a
 different variant or into a stale database is an error — use
 `--create` (which starts a fresh database, removing any existing
-file) to rescan. Exit code 2 if any file fails to read or a guard
-trips.
+file) to rescan. `--decode-first` restricts candidate fragment
+starts to discovered instruction boundaries (linear sweep + branch
+targets) — about 1.8× faster on data-heavy corpora, retaining most
+fragments on real code, but missing overlapping code. Exit code 2 if
+any file fails to read or a guard trips.
 
 Query the database with a JSON spec (typed expressions, no `eval`):
 

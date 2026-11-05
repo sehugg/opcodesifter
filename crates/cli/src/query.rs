@@ -624,6 +624,7 @@ mod tests {
             min_len: 2,
             max_len: 32,
             variant: opcodesifter_core::opcode::CpuVariant::Nmos,
+            decode_first: false,
         })
         .unwrap();
         assert!(out.file_errors.is_empty());
@@ -741,6 +742,7 @@ mod tests {
             min_len: 2,
             max_len: 128,
             variant: opcodesifter_core::opcode::CpuVariant::Nmos,
+            decode_first: false,
         })
         .unwrap();
         assert!(outcome.file_errors.is_empty());
@@ -788,6 +790,7 @@ mod tests {
             min_len: 2,
             max_len: 32,
             variant: opcodesifter_core::opcode::CpuVariant::Nmos,
+            decode_first: false,
         })
         .unwrap();
         assert!(outcome.file_errors.is_empty());

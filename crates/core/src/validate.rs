@@ -69,6 +69,49 @@ pub fn validate_fragment_for(variant: CpuVariant, bytes: &[u8]) -> Result<usize,
     Ok(count)
 }
 
+/// Decode-first fragment discovery (Phase 2): linearly sweep
+/// `bytes` from offset 0, recording every instruction boundary as
+/// a potential fragment start. Illegal opcodes and data bytes
+/// resync by advancing one byte (embedded tables/text in a ROM are
+/// indistinguishable from code at this stage, so resync is the
+/// only option). Branch targets are also recorded as entry points
+/// (relative offsets map directly onto file offsets; absolute
+/// `JMP`/`JSR` targets do not, as the file's load address is
+/// unknown). The result is sorted and deduplicated.
+///
+/// Fragments starting at undiscovered offsets (overlapping /
+/// self-modifying code, or code reachable only from an absolute
+/// jump) are intentionally not found in this mode.
+pub fn discover_boundaries(variant: CpuVariant, bytes: &[u8]) -> Vec<usize> {
+    let mut bounds: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        bounds.push(i);
+        let op = opcode_for(variant, bytes[i]);
+        let len = op.len as usize;
+        if !op.legal || len == 0 || i + len > bytes.len() {
+            i += 1;
+            continue;
+        }
+        // Record relative-branch targets as entry points.
+        let branch = match op.mode {
+            AddrMode::Branch => Some((i + 2, i + 1)),
+            AddrMode::ZeroPageBitBranch => Some((i + 3, i + 2)),
+            _ => None,
+        };
+        if let Some((insn_end, rel_at)) = branch {
+            let target = insn_end as i32 + bytes[rel_at] as i8 as i32;
+            if target >= 0 && (target as usize) < bytes.len() {
+                bounds.push(target as usize);
+            }
+        }
+        i += len;
+    }
+    bounds.sort_unstable();
+    bounds.dedup();
+    bounds
+}
+
 /// Legacy-compatible helper mirroring the old
 /// `validateSequence(insns, start, maxlen) -> len`: walk at most
 /// `maxlen` bytes from `start`, return the tiled length, or 0 if an
@@ -105,6 +148,25 @@ pub fn validate_sequence(bytes: &[u8], start: usize, maxlen: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discover_boundaries_finds_instructions_and_branch_targets() {
+        use CpuVariant::Nmos;
+        // LDA #$42; STA $20; BEQ +2; NOP; NOP; INC $20
+        let code = [0xa9, 0x42, 0x85, 0x20, 0xf0, 0x02, 0xea, 0xea, 0xe6, 0x20];
+        let bounds = discover_boundaries(Nmos, &code);
+        // Boundaries: each instruction start + BEQ target (offset 8).
+        assert_eq!(bounds, vec![0, 2, 4, 6, 7, 8]);
+        // A data byte resyncs at +1 without breaking the walk.
+        let with_data = [0xa9, 0x42, 0x02, 0x85, 0x20]; // 0x02 illegal
+        assert_eq!(discover_boundaries(Nmos, &with_data), vec![0, 2, 3]);
+        // Empty input discovers nothing.
+        assert!(discover_boundaries(Nmos, &[]).is_empty());
+        // 65C02-only opcode is a boundary on 65C02, data on NMOS.
+        assert_eq!(discover_boundaries(CpuVariant::Cmos65, &[0x1a]), vec![0]);
+        // (NMOS: 0x1a illegal -> resync past it, no more boundaries.)
+        assert_eq!(discover_boundaries(Nmos, &[0x1a]), vec![0]);
+    }
 
     #[test]
     fn cmos65_validate() {

@@ -12,7 +12,7 @@ use opcodesifter_core::executor::{Executor, SimError};
 use opcodesifter_core::fingerprint::{fingerprints, is_boring, is_too_much, noop_fingerprints, Fingerprint};
 use opcodesifter_core::opcode::CpuVariant;
 use opcodesifter_core::provenance::Provenance;
-use opcodesifter_core::validate::{validate_fragment_for, ValidateError};
+use opcodesifter_core::validate::{discover_boundaries, validate_fragment_for, ValidateError};
 use opcodesifter_core::vector::{test_vectors, TestVector, VECTOR_SET};
 use opcodesifter_core::Outputs;
 use opcodesifter_executor_6502::AnyExecutor;
@@ -33,6 +33,11 @@ pub struct ScanOptions {
     pub max_len: usize,
     /// CPU variant whose decode table + executor semantics apply.
     pub variant: CpuVariant,
+    /// Decode-first mode: only try fragments starting at discovered
+    /// instruction boundaries (linear sweep + branch targets)
+    /// instead of every byte offset. Faster and fewer false
+    /// fragments, but overlapping code is not found. Default off.
+    pub decode_first: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -140,6 +145,7 @@ fn scan_bytes(
     min_len: usize,
     max_len: usize,
     variant: CpuVariant,
+    decode_first: bool,
 ) -> (Vec<FragmentRecord>, Tallies) {
     let mut executor = AnyExecutor::for_variant(variant);
     let mut records = Vec::new();
@@ -154,7 +160,14 @@ fn scan_bytes(
         return (records, t);
     }
 
-    for offset in 0..bytes.len() {
+    // Candidate fragment starts. Every-offset mode is the default;
+    // decode-first restricts to discovered instruction boundaries.
+    let starts: Vec<usize> = if decode_first {
+        discover_boundaries(variant, bytes)
+    } else {
+        (0..bytes.len()).collect()
+    };
+    for offset in starts {
         for len in min_len..=max_len {
             let end = offset + len;
             if end > bytes.len() {
@@ -382,6 +395,7 @@ pub fn scan_files(opts: &ScanOptions) -> Result<ScanOutcome, String> {
     let min_len = opts.min_len;
     let max_len = opts.max_len;
     let variant = opts.variant;
+    let decode_first = opts.decode_first;
 
     let file_results: Vec<FileResult> = pool.install(|| {
         files
@@ -399,7 +413,7 @@ pub fn scan_files(opts: &ScanOptions) -> Result<ScanOutcome, String> {
                         }
                     }
                 };
-                let (records, tallies) = scan_bytes(&source, &bytes, &vecs, &noop, min_len, max_len, variant);
+                let (records, tallies) = scan_bytes(&source, &bytes, &vecs, &noop, min_len, max_len, variant, decode_first);
                 if verbose {
                     eprintln!(
                         "#file {} bytes={} stored={} considered={}",
@@ -473,6 +487,7 @@ mod tests {
             min_len: 2,
             max_len: 32,
             variant: CpuVariant::Nmos,
+            decode_first: false,
         }
     }
 
@@ -543,6 +558,37 @@ mod tests {
         let store = Store::open(&db).unwrap();
         assert_eq!(store.get_meta("vectors").unwrap().as_deref(), Some(VECTOR_SET));
         let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn decode_first_is_a_subset_of_every_offset() {
+        let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/golden.bin");
+        // Default scan collects every fragment.
+        let db_all = temp_db();
+        scan_files(&opts(db_all.clone(), vec![src.clone()])).unwrap();
+        let all = Store::open(&db_all).unwrap().export_clusters().unwrap();
+        let all_set: std::collections::HashSet<Vec<u8>> =
+            all.iter().flat_map(|c| c.members.iter().map(|m| m.insns.clone())).collect();
+        // Decode-first scan must find a subset (never anything new).
+        let db_df = temp_db();
+        let mut o = opts(db_df.clone(), vec![src.clone()]);
+        o.decode_first = true;
+        let outcome = scan_files(&o).unwrap();
+        let df = Store::open(&db_df).unwrap().export_clusters().unwrap();
+        let df_set: std::collections::HashSet<Vec<u8>> =
+            df.iter().flat_map(|c| c.members.iter().map(|m| m.insns.clone())).collect();
+        assert!(!df_set.is_empty());
+        assert!(df_set.is_subset(&all_set));
+        // It did skip some work: fewer windows considered.
+        let db_all2 = temp_db();
+        let outcome_all = scan_files(&opts(db_all2.clone(), vec![src.clone()])).unwrap();
+        assert!(outcome.tallies.considered < outcome_all.tallies.considered);
+        // The fragment at offset 0 (a real instruction start) is found.
+        assert!(df_set.iter().any(|ins| ins.starts_with(&[0x18]))); // CLC first
+        let _ = std::fs::remove_file(&db_all);
+        let _ = std::fs::remove_file(&db_all2);
+        let _ = std::fs::remove_file(&db_df);
     }
 
     #[test]

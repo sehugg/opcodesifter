@@ -42,6 +42,11 @@ enum Cmd {
         /// bound to one variant; scanning with a different one errors.
         #[arg(long, default_value = "nmos")]
         variant: String,
+        /// Decode-first discovery: only try fragments starting at
+        /// discovered instruction boundaries (linear sweep + branch
+        /// targets) instead of every byte offset.
+        #[arg(long)]
+        decode_first: bool,
         /// Corpus files to scan.
         files: Vec<PathBuf>,
     },
@@ -120,7 +125,7 @@ fn hex_bytes(text: &str) -> Result<Vec<u8>, String> {
 fn main() {
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Scan { db, create, verbose, jobs, min_len, max_len, variant, files } => {
+        Cmd::Scan { db, create, verbose, jobs, min_len, max_len, variant, decode_first, files } => {
             if min_len > max_len || min_len == 0 {
                 eprintln!("error: require 1 <= --min-len <= --max-len");
                 std::process::exit(2);
@@ -138,6 +143,7 @@ fn main() {
                 min_len,
                 max_len,
                 variant,
+                decode_first,
             };
             match scan_files(&opts) {
                 Ok(outcome) => {
