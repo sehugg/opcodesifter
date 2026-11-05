@@ -66,10 +66,13 @@ opcodesifter scan --db 6502.db *.bin
 
 Flags: `--min-len` (default 2), `--max-len` (default 32; raise it for
 long routines), `--jobs`, `-v`, `--variant nmos|65c02` (default
-`nmos`; a database is bound to one variant — scanning a 65C02 corpus
-into an NMOS database, or vice versa, is an error, since fingerprints
-from different CPUs must not mix). Exit code 2 if any file fails to
-read or the variant guard trips.
+`nmos`). A database is bound to one CPU variant and one test-vector
+set (`v2-structured`, 16 vectors: 5 constants, 4 structured patterns,
+3 seeded random, 4 adversarial register seeds); scanning with a
+different variant or into a stale database is an error — use
+`--create` (which starts a fresh database, removing any existing
+file) to rescan. Exit code 2 if any file fails to read or a guard
+trips.
 
 Query the database with a JSON spec (typed expressions, no `eval`):
 

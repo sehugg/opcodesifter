@@ -166,10 +166,25 @@ pub struct TestVector {
   which is fine on a fresh start).
 - v1 set: constant fills `00, 01, 80, FE, FF` + 11 seeded random fills
   (16 total), matching the old *count* for familiarity, not for compat.
+- **v2 set (`v2-structured`, Phase 2)** — same count, same cost,
+  better discrimination: 5 constant fills + 4 structured patterns
+  (address ramp `mem[a]=a`, inverse ramp, `AA/55` checkerboard,
+  16-byte block ramp — these pin address- and bit-correlated
+  behavior random fills blur) + 3 seeded random fills + 4
+  adversarial register seeds on random images (`A=0x7F,C=V` for ADC
+  overflow; `A=0x80,C` for ASL carry-out; `A=0xFF,C=0` for SBC
+  borrow; `A=0x00,Z,N` for zero/branch cases; `X=0xFF` for zp-index
+  wrap). Uniform random data is weak exactly on these rare-input
+  cases, which is where false equivalences come from (§13).
 - Vectors are generated once per process and shared read-only across
   rayon threads (`Arc<Vec<TestVector>>`); each run copies the image
   into its thread-local bus (memcpy of 64 KiB is cheaper than the old
   per-run allocation churn and is easily fast enough).
+- The set is versioned (`core::vector::VECTOR_SET`) and recorded in
+  the store's `meta` table at scan time. `scan` refuses to mix sets
+  in one database (fingerprints would compare different inputs);
+  `--create` starts a fresh database (the file is removed first),
+  which is now the documented recovery path for a stale DB.
 
 ### 4.3 Outputs and fingerprints
 
@@ -634,6 +649,13 @@ liveness-aware contexts (which symbols are live-out at a site);
 structured + adversarial vector sets; SMT/exhaustive promotion of
 clusters to trusted rules.
 
+Phase 2, item: **structured + adversarial vector sets** ✅
+(implemented) — `v2-structured`: 5 constants + 4 patterns +
+3 random + 4 adversarial register seeds (§4.2). The scanner records
+the set in `meta` and refuses to mix sets (or pre-tracking v1 DBs)
+in one database; `Store::create` now removes the file first, so
+`--create` is a true fresh start and the guard's recovery advice.
+
 Phase 2, item: **65C02 variant as a second `Executor` impl** ✅
 (implemented) — `scan --variant nmos|65c02` (default `nmos`) selects
 both the decode table and the executor; `--disasm` in `query` and
@@ -688,8 +710,11 @@ tallies are unchanged by the caller-frame change.
   trait bounds it to one crate.
 - **False equivalences from 16 vectors.** Real risk for optimizer use.
   Mitigated by design: fingerprints are *candidates*; §9.2 export
-  marks them as such, and Phase 2 adds a dense re-validation pass
-  before any rule is trusted.
+  marks them as such. Phase 2 (done): the v2 vector set targets the
+  rare-input cases where uniform random data merges distinct
+  functions (overflow/carry/borrow/wrap/zero). Remaining: SMT/
+  exhaustive promotion of clusters to *trusted* rules before any
+  rule is applied without re-validation.
 - **SQLite write throughput.** Single-writer + one transaction per
   file + prepared statements. If this saturates, the escape hatch is
   JSONL-first scanning (workers write JSONL, a loader ingests) — the
@@ -705,10 +730,10 @@ tallies are unchanged by the caller-frame change.
 
 ## 14. Open questions
 
-1. Vector count and composition for v1 — keep 16, or move straight to
-   a structured set (powers of two, carry-in variants) at M1? The
-   fingerprint format makes this a one-line change either way; the
-   cost is re-scanning.
+1. Vector count and composition — **answered in Phase 2**: keep 16,
+   but make them structured + adversarial (`v2-structured`). The
+   fingerprint format made this a one-line change; the cost was a
+   rescan, enforced by the `meta`-based guard.
 2. Should `inputs` be fingerprinted/stored per fragment (as in §9.2)
    from the start, or added when the optimizer lands at M4? (This
    doc's recommendation: record them during scan — `RunState` already

@@ -21,6 +21,7 @@ pub const SCHEMA: &str = include_str!("schema.sql");
 #[derive(Debug)]
 pub enum StoreError {
     Sqlite(rusqlite::Error),
+    Io(std::io::Error),
     MissingSchema,
 }
 
@@ -28,6 +29,7 @@ impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StoreError::Sqlite(e) => write!(f, "sqlite: {e}"),
+            StoreError::Io(e) => write!(f, "io: {e}"),
             StoreError::MissingSchema => {
                 write!(f, "database has no fragments table (run with --create first)")
             }
@@ -40,6 +42,12 @@ impl std::error::Error for StoreError {}
 impl From<rusqlite::Error> for StoreError {
     fn from(e: rusqlite::Error) -> Self {
         StoreError::Sqlite(e)
+    }
+}
+
+impl From<std::io::Error> for StoreError {
+    fn from(e: std::io::Error) -> Self {
+        StoreError::Io(e)
     }
 }
 
@@ -120,7 +128,13 @@ impl Store {
     }
 
     /// Create a new database at `path` and apply the schema.
+    /// Create a **fresh** database: any existing file at `path` is
+    /// removed first. This is the correct way to rescan after a
+    /// vector-set or variant change (see the scan guards).
     pub fn create(path: &Path) -> Result<Store> {
+        if path.exists() {
+            std::fs::remove_file(path)?;
+        }
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
         Self::finish_setup(&conn)?;

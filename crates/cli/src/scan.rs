@@ -13,7 +13,7 @@ use opcodesifter_core::fingerprint::{fingerprints, is_boring, is_too_much, noop_
 use opcodesifter_core::opcode::CpuVariant;
 use opcodesifter_core::provenance::Provenance;
 use opcodesifter_core::validate::{validate_fragment_for, ValidateError};
-use opcodesifter_core::vector::{test_vectors, TestVector};
+use opcodesifter_core::vector::{test_vectors, TestVector, VECTOR_SET};
 use opcodesifter_core::Outputs;
 use opcodesifter_executor_6502::AnyExecutor;
 use opcodesifter_store::{BatchStats, FragmentRecord, Store};
@@ -316,6 +316,31 @@ pub fn scan_files(opts: &ScanOptions) -> Result<ScanOutcome, String> {
         store
             .set_meta("variant", opts.variant.name())
             .map_err(|e| e.to_string())?;
+        // Fingerprints are only meaningful relative to their vector
+        // set. If the set changes (v1 -> v2), old columns would be
+        // compared against new-vector queries: refuse to mix.
+        match store.get_meta("vectors").map_err(|e| e.to_string())? {
+            Some(existing) if existing != VECTOR_SET => {
+                return Err(format!(
+                    "database {} was scanned with vector set '{existing}', not '{VECTOR_SET}' — fingerprints are not comparable; rescan with --create",
+                    opts.db.display()
+                ));
+            }
+            Some(_) => {}
+            None => {
+                // No key: either a fresh DB (fine) or a pre-meta DB
+                // scanned with v1 vectors (not fine if it has data).
+                if store.fragment_count().map_err(|e| e.to_string())? > 0 {
+                    return Err(format!(
+                        "database {} predates vector-set tracking (scanned with v1 vectors) — rescan with --create",
+                        opts.db.display()
+                    ));
+                }
+            }
+        }
+        store
+            .set_meta("vectors", VECTOR_SET)
+            .map_err(|e| e.to_string())?;
         drop(store);
     }
 
@@ -469,7 +494,9 @@ mod tests {
         let found = frags.iter().flat_map(|c| &c.members).any(|m| m.insns == vec![0x1a, 0x85, 0x20]);
         assert!(found, "INC A; STA $20 must be stored under 65c02");
         // The variant guard rejects an NMOS scan into this DB.
-        let err = match scan_files(&opts(db.clone(), vec![src.clone()])) {
+        let mut guard_o = opts(db.clone(), vec![src.clone()]);
+        guard_o.create = false;
+        let err = match scan_files(&guard_o) {
             Err(e) => e,
             Ok(_) => panic!("expected variant guard error"),
         };
@@ -489,6 +516,33 @@ mod tests {
         assert!(!found2);
         let _ = std::fs::remove_file(&db);
         let _ = std::fs::remove_file(&db2);
+    }
+
+    #[test]
+    fn vector_set_guard_rejects_stale_databases() {
+        let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/golden.bin");
+        let db = temp_db();
+        scan_files(&opts(db.clone(), vec![src.clone()])).unwrap();
+        // Tamper: claim the DB was scanned with the v1 set.
+        let store = Store::open(&db).unwrap();
+        store.set_meta("vectors", "v1-random").unwrap();
+        drop(store);
+        let mut guard_o = opts(db.clone(), vec![src.clone()]);
+        guard_o.create = false;
+        let err = match scan_files(&guard_o) {
+            Err(e) => e,
+            Ok(_) => panic!("expected vector-set guard error"),
+        };
+        assert!(err.contains("v1-random") && err.contains("rescan"), "{err}");
+        let _ = err;
+        // --create wipes the slate and rescans cleanly.
+        let mut o = opts(db.clone(), vec![src.clone()]);
+        o.create = true;
+        scan_files(&o).unwrap();
+        let store = Store::open(&db).unwrap();
+        assert_eq!(store.get_meta("vectors").unwrap().as_deref(), Some(VECTOR_SET));
+        let _ = std::fs::remove_file(&db);
     }
 
     #[test]
