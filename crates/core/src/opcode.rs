@@ -474,6 +474,315 @@ pub fn disassemble_fragment_for(variant: CpuVariant, bytes: &[u8]) -> Vec<String
     out
 }
 
+// ---------------------------------------------------------------- use/def
+//
+// DESIGN-phase2.md §1: register/flag use-def masks and a
+// mode-based memory access classification. Both Phase 2 features
+// (liveness, promotion domain) need these; they are derived from
+// (mnemonic, mode) at decode time rather than stored in the
+// 256-row table, so the decode table stays unchanged.
+
+/// Register/flag bit positions in [`UseDef`] masks.
+pub const BIT_A: u8 = 1 << 0;
+pub const BIT_X: u8 = 1 << 1;
+pub const BIT_Y: u8 = 1 << 2;
+pub const BIT_C: u8 = 1 << 3;
+pub const BIT_Z: u8 = 1 << 4;
+pub const BIT_N: u8 = 1 << 5;
+pub const BIT_V: u8 = 1 << 6;
+pub const BIT_SP: u8 = 1 << 7;
+
+/// Register/flag use-def masks for one opcode, derived from the
+/// mnemonic and addressing mode (DESIGN-phase2.md §1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UseDef {
+    pub reads: u8,
+    pub writes: u8,
+}
+
+/// Register/flag use-def for `op`. Derived from the mnemonic
+/// family; irregulars have explicit arms. The default arm
+/// (undocumented mnemonics) reads and writes every tracked
+/// bit — maximally conservative, and consumers additionally
+/// treat illegal opcodes as analysis barriers, so the catch-
+/// all is never load-bearing.
+///
+/// The I and D flags are not tracked (no [`Symbol`] for them);
+/// `CLI`/`SEI`/`CLD`/`SED` therefore have empty masks.
+pub fn reg_use_def(op: Op) -> UseDef {
+    let (mut reads, mut writes) = (0u8, 0u8);
+    match op.mnemonic {
+        "LDA" => writes = BIT_A | BIT_Z | BIT_N,
+        "LDX" => writes = BIT_X | BIT_Z | BIT_N,
+        "LDY" => writes = BIT_Y | BIT_Z | BIT_N,
+        "STA" => reads = BIT_A,
+        "STX" => reads = BIT_X,
+        "STY" => reads = BIT_Y,
+        "STZ" => {}
+        "ADC" | "SBC" => {
+            reads = BIT_A | BIT_C;
+            writes = BIT_A | BIT_C | BIT_Z | BIT_N | BIT_V;
+        }
+        "AND" | "ORA" | "EOR" => {
+            reads = BIT_A;
+            writes = BIT_A | BIT_Z | BIT_N;
+        }
+        "CMP" => {
+            reads = BIT_A;
+            writes = BIT_C | BIT_Z | BIT_N;
+        }
+        "CPX" => {
+            reads = BIT_X;
+            writes = BIT_C | BIT_Z | BIT_N;
+        }
+        "CPY" => {
+            reads = BIT_Y;
+            writes = BIT_C | BIT_Z | BIT_N;
+        }
+        // Accumulator forms (mode Implied) also touch A; memory
+        // forms act on the accessed byte instead.
+        "ASL" | "LSR" => {
+            if op.mode == AddrMode::Implied {
+                reads = BIT_A;
+                writes = BIT_A;
+            }
+            writes |= BIT_C | BIT_Z | BIT_N;
+        }
+        "ROL" | "ROR" => {
+            reads = BIT_C;
+            if op.mode == AddrMode::Implied {
+                reads |= BIT_A;
+                writes = BIT_A;
+            }
+            writes |= BIT_C | BIT_Z | BIT_N;
+        }
+        "INC" | "DEC" => {
+            if op.mode == AddrMode::Implied {
+                reads = BIT_A;
+                writes = BIT_A;
+            }
+            writes |= BIT_Z | BIT_N;
+        }
+        "TAX" => {
+            reads = BIT_A;
+            writes = BIT_X | BIT_Z | BIT_N;
+        }
+        "TAY" => {
+            reads = BIT_A;
+            writes = BIT_Y | BIT_Z | BIT_N;
+        }
+        "TXA" => {
+            reads = BIT_X;
+            writes = BIT_A | BIT_Z | BIT_N;
+        }
+        "TYA" => {
+            reads = BIT_Y;
+            writes = BIT_A | BIT_Z | BIT_N;
+        }
+        "TSX" => {
+            reads = BIT_SP;
+            writes = BIT_X | BIT_Z | BIT_N;
+        }
+        // TXS is the register-transfer exception: it writes SP
+        // but sets no flags.
+        "TXS" => {
+            reads = BIT_X;
+            writes = BIT_SP;
+        }
+        "INX" | "DEX" => {
+            reads = BIT_X;
+            writes = BIT_X | BIT_Z | BIT_N;
+        }
+        "INY" | "DEY" => {
+            reads = BIT_Y;
+            writes = BIT_Y | BIT_Z | BIT_N;
+        }
+        "PHA" => {
+            reads = BIT_A | BIT_SP;
+            writes = BIT_SP;
+        }
+        "PHP" => {
+            reads = BIT_C | BIT_Z | BIT_N | BIT_V | BIT_SP;
+            writes = BIT_SP;
+        }
+        "PHX" => {
+            reads = BIT_X | BIT_SP;
+            writes = BIT_SP;
+        }
+        "PHY" => {
+            reads = BIT_Y | BIT_SP;
+            writes = BIT_SP;
+        }
+        "PLA" => {
+            reads = BIT_SP;
+            writes = BIT_A | BIT_Z | BIT_N | BIT_SP;
+        }
+        "PLP" => {
+            reads = BIT_SP;
+            writes = BIT_C | BIT_Z | BIT_N | BIT_V | BIT_SP;
+        }
+        "PLX" => {
+            reads = BIT_SP;
+            writes = BIT_X | BIT_Z | BIT_N | BIT_SP;
+        }
+        "PLY" => {
+            reads = BIT_SP;
+            writes = BIT_Y | BIT_Z | BIT_N | BIT_SP;
+        }
+        "BCC" | "BCS" => reads = BIT_C,
+        "BEQ" | "BNE" => reads = BIT_Z,
+        "BPL" | "BMI" => reads = BIT_N,
+        "BVC" | "BVS" => reads = BIT_V,
+        "BRA" => {}
+        // 65C02 bit instructions: memory bit test/modify, no
+        // register or flag effects.
+        "RMB" | "SMB" | "BBR" | "BBS" => {}
+        // BIT # sets only Z (no memory bits to copy from); the
+        // zp/abs forms also set N and V.
+        "BIT" => {
+            reads = BIT_A;
+            writes = if op.mode == AddrMode::Immediate {
+                BIT_Z
+            } else {
+                BIT_Z | BIT_N | BIT_V
+            };
+        }
+        "JSR" => {
+            reads = BIT_SP;
+            writes = BIT_SP;
+        }
+        "RTS" => {
+            reads = BIT_SP;
+            writes = BIT_SP;
+        }
+        "RTI" => {
+            reads = BIT_SP;
+            writes = BIT_C | BIT_Z | BIT_N | BIT_V | BIT_SP;
+        }
+        "JMP" => {}
+        "CLC" | "SEC" => writes = BIT_C,
+        "CLV" => writes = BIT_V,
+        "CLI" | "SEI" | "CLD" | "SED" => {}
+        "NOP" => {}
+        "BRK" => {
+            reads = BIT_SP;
+            writes = BIT_SP;
+        }
+        "STP" | "WAI" => {}
+        _ => {
+            // Undocumented / unknown mnemonics: conservative
+            // catch-all (see doc comment).
+            reads = 0xff;
+            writes = 0xff;
+        }
+    }
+    UseDef { reads, writes }
+}
+
+/// One memory reference class for [`MemAccess`]: an exact
+/// address, or a data-dependent class (any zp byte, one
+/// absolute page, or any absolute address).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemRef {
+    Exact(u16),
+    AnyZp,
+    Page(u16),
+    AnyAbs,
+}
+
+/// Memory reads and writes of one instruction, as reference
+/// classes (DESIGN-phase2.md §1.3).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemAccess {
+    pub reads: Vec<MemRef>,
+    pub writes: Vec<MemRef>,
+}
+
+/// Memory accesses performed by the instruction whose bytes
+/// start at `bytes` (opcode + operands). Pointer reads of
+/// indirect addressing are separate `reads` entries (exact zp
+/// for `(aa),y` / `(zp)`, data-dependent [`MemRef::AnyZp`]
+/// for `(aa,x)`). `JMP`/`JSR` absolute targets are not memory
+/// reads and yield no access. Truncated input (fewer bytes
+/// than `op.len`) yields an empty access.
+pub fn mem_access(op: Op, bytes: &[u8]) -> MemAccess {
+    let mut out = MemAccess::default();
+    if bytes.is_empty() || bytes.len() < op.len as usize {
+        return out;
+    }
+    // Store vs read-modify-write vs load: decides whether the
+    // main operand reference is a write, both, or a read.
+    // Undocumented mnemonics default to "rmw" (conservative).
+    let class = match op.mnemonic {
+        "STA" | "STX" | "STY" | "STZ" => "store",
+        "ASL" | "ROL" | "LSR" | "ROR" | "INC" | "DEC" => "rmw",
+        "ADC" | "AND" | "BIT" | "BBR" | "BBS" | "CMP" | "CPX" | "CPY" | "EOR" | "JMP" | "LDA"
+        | "LDX" | "LDY" | "ORA" | "SBC" => "read",
+        _ => "rmw",
+    };
+    fn main_ref(out: &mut MemAccess, r: MemRef, class: &str) {
+        match class {
+            "store" => out.writes.push(r),
+            "rmw" => {
+                out.reads.push(r);
+                out.writes.push(r);
+            }
+            _ => out.reads.push(r),
+        }
+    }
+    let zp = if bytes.len() >= 2 { bytes[1] as u16 } else { 0 };
+    let abs = if bytes.len() >= 3 {
+        bytes[1] as u16 | ((bytes[2] as u16) << 8)
+    } else {
+        zp
+    };
+    match op.mode {
+        AddrMode::Immediate | AddrMode::Implied | AddrMode::Branch => {}
+        AddrMode::ZeroPage => main_ref(&mut out, MemRef::Exact(zp), class),
+        AddrMode::Absolute => {
+            if op.mnemonic != "JMP" && op.mnemonic != "JSR" {
+                main_ref(&mut out, MemRef::Exact(abs), class);
+            }
+        }
+        AddrMode::ZeroPageX | AddrMode::ZeroPageY => main_ref(&mut out, MemRef::AnyZp, class),
+        AddrMode::AbsoluteX | AddrMode::AbsoluteY => main_ref(&mut out, MemRef::Page(abs), class),
+        AddrMode::IndirectX => {
+            out.reads.push(MemRef::AnyZp); // pointer (zp+X)
+            main_ref(&mut out, MemRef::AnyAbs, class);
+        }
+        AddrMode::IndirectY | AddrMode::ZeroPageIndirect => {
+            out.reads.push(MemRef::Exact(zp)); // pointer (zp)
+            main_ref(&mut out, MemRef::AnyAbs, class);
+        }
+        AddrMode::Indirect => out.reads.push(MemRef::Exact(abs)),
+        AddrMode::ZeroPageBit => {
+            out.reads.push(MemRef::Exact(zp));
+            out.writes.push(MemRef::Exact(zp));
+        }
+        AddrMode::ZeroPageBitBranch => out.reads.push(MemRef::Exact(zp)),
+    }
+    out
+}
+
+impl AddrMode {
+    /// True for modes whose effective address is data-dependent
+    /// (indexed or indirect). Promotion's exhaustive tier
+    /// excludes fragments using these (DESIGN-phase2.md §3.4).
+    pub fn is_indexed_or_indirect(self) -> bool {
+        matches!(
+            self,
+            AddrMode::ZeroPageX
+                | AddrMode::ZeroPageY
+                | AddrMode::AbsoluteX
+                | AddrMode::AbsoluteY
+                | AddrMode::Indirect
+                | AddrMode::IndirectX
+                | AddrMode::IndirectY
+                | AddrMode::ZeroPageIndirect
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -559,5 +868,153 @@ mod tests {
         let lines = disassemble_fragment(&[0xa9, 0x42, 0x85, 0x20, 0xea]);
         assert_eq!(lines, vec!["0000: LDA #$42", "0002: STA $20", "0004: NOP"]);
         assert!(disassemble_fragment(&[]).is_empty());
+    }
+
+    // --- Use/def (DESIGN-phase2.md §1) ---
+
+    fn ud(byte: u8) -> UseDef {
+        reg_use_def(opcode(byte))
+    }
+
+    #[test]
+    fn reg_use_def_families() {
+        use CpuVariant::Cmos65;
+        let no = UseDef { reads: 0, writes: 0 };
+        // Loads/stores
+        assert_eq!(ud(0xa9), UseDef { reads: 0, writes: BIT_A | BIT_Z | BIT_N }); // LDA #
+        assert_eq!(ud(0xa5), UseDef { reads: 0, writes: BIT_A | BIT_Z | BIT_N }); // LDA zp
+        assert_eq!(ud(0x85), UseDef { reads: BIT_A, writes: 0 }); // STA zp
+        assert_eq!(ud(0xa2), UseDef { reads: 0, writes: BIT_X | BIT_Z | BIT_N }); // LDX #
+        assert_eq!(ud(0x86), UseDef { reads: BIT_X, writes: 0 }); // STX zp
+        assert_eq!(ud(0x84), UseDef { reads: BIT_Y, writes: 0 }); // STY zp
+        // ALU
+        assert_eq!(ud(0x69), UseDef { reads: BIT_A | BIT_C, writes: BIT_A | BIT_C | BIT_Z | BIT_N | BIT_V }); // ADC #
+        assert_eq!(ud(0xe9), UseDef { reads: BIT_A | BIT_C, writes: BIT_A | BIT_C | BIT_Z | BIT_N | BIT_V }); // SBC #
+        assert_eq!(ud(0x29), UseDef { reads: BIT_A, writes: BIT_A | BIT_Z | BIT_N }); // AND #
+        assert_eq!(ud(0xc9), UseDef { reads: BIT_A, writes: BIT_C | BIT_Z | BIT_N }); // CMP #
+        assert_eq!(ud(0xe0), UseDef { reads: BIT_X, writes: BIT_C | BIT_Z | BIT_N }); // CPX #
+        assert_eq!(ud(0xc0), UseDef { reads: BIT_Y, writes: BIT_C | BIT_Z | BIT_N }); // CPY #
+        // Shifts: A-form reads A, mem form does not; ROL/ROR read C.
+        assert_eq!(ud(0x0a), UseDef { reads: BIT_A, writes: BIT_A | BIT_C | BIT_Z | BIT_N }); // ASL A
+        assert_eq!(ud(0x06), UseDef { reads: 0, writes: BIT_C | BIT_Z | BIT_N }); // ASL zp
+        assert_eq!(ud(0x2a), UseDef { reads: BIT_A | BIT_C, writes: BIT_A | BIT_C | BIT_Z | BIT_N }); // ROL A
+        assert_eq!(ud(0x26), UseDef { reads: BIT_C, writes: BIT_C | BIT_Z | BIT_N }); // ROL zp
+        assert_eq!(ud(0x4a), UseDef { reads: BIT_A, writes: BIT_A | BIT_C | BIT_Z | BIT_N }); // LSR A
+        // INC/DEC
+        assert_eq!(ud(0xe6), UseDef { reads: 0, writes: BIT_Z | BIT_N }); // INC zp
+        assert_eq!(reg_use_def(opcode_for(Cmos65, 0x1a)), UseDef { reads: BIT_A, writes: BIT_A | BIT_Z | BIT_N }); // INC A
+        assert_eq!(reg_use_def(opcode_for(Cmos65, 0x3a)), UseDef { reads: BIT_A, writes: BIT_A | BIT_Z | BIT_N }); // DEC A
+        // Transfers
+        assert_eq!(ud(0xaa), UseDef { reads: BIT_A, writes: BIT_X | BIT_Z | BIT_N }); // TAX
+        assert_eq!(ud(0xba), UseDef { reads: BIT_SP, writes: BIT_X | BIT_Z | BIT_N }); // TSX
+        assert_eq!(ud(0x9a), UseDef { reads: BIT_X, writes: BIT_SP }); // TXS (no flags!)
+        assert_eq!(ud(0xe8), UseDef { reads: BIT_X, writes: BIT_X | BIT_Z | BIT_N }); // INX
+        assert_eq!(ud(0xca), UseDef { reads: BIT_X, writes: BIT_X | BIT_Z | BIT_N }); // DEX
+        // Stack
+        assert_eq!(ud(0x48), UseDef { reads: BIT_A | BIT_SP, writes: BIT_SP }); // PHA
+        assert_eq!(ud(0x08), UseDef { reads: BIT_C | BIT_Z | BIT_N | BIT_V | BIT_SP, writes: BIT_SP }); // PHP
+        assert_eq!(ud(0x68), UseDef { reads: BIT_SP, writes: BIT_A | BIT_Z | BIT_N | BIT_SP }); // PLA
+        assert_eq!(ud(0x28), UseDef { reads: BIT_SP, writes: BIT_C | BIT_Z | BIT_N | BIT_V | BIT_SP }); // PLP
+        assert_eq!(reg_use_def(opcode_for(Cmos65, 0xda)), UseDef { reads: BIT_X | BIT_SP, writes: BIT_SP }); // PHX
+        assert_eq!(reg_use_def(opcode_for(Cmos65, 0xfa)), UseDef { reads: BIT_SP, writes: BIT_X | BIT_Z | BIT_N | BIT_SP }); // PLX
+        // Branches read exactly one flag.
+        assert_eq!(ud(0xf0), UseDef { reads: BIT_Z, writes: 0 }); // BEQ
+        assert_eq!(ud(0xd0), UseDef { reads: BIT_Z, writes: 0 }); // BNE
+        assert_eq!(ud(0x90), UseDef { reads: BIT_C, writes: 0 }); // BCC
+        assert_eq!(ud(0x10), UseDef { reads: BIT_N, writes: 0 }); // BPL
+        assert_eq!(ud(0x50), UseDef { reads: BIT_V, writes: 0 }); // BVC
+        assert_eq!(reg_use_def(opcode_for(Cmos65, 0x80)), no); // BRA
+        // BIT: zp/abs set N,V; immediate only Z.
+        assert_eq!(ud(0x24), UseDef { reads: BIT_A, writes: BIT_Z | BIT_N | BIT_V }); // BIT zp
+        assert_eq!(reg_use_def(opcode_for(Cmos65, 0x89)), UseDef { reads: BIT_A, writes: BIT_Z }); // BIT #
+        // Control flow
+        assert_eq!(ud(0x20), UseDef { reads: BIT_SP, writes: BIT_SP }); // JSR
+        assert_eq!(ud(0x60), UseDef { reads: BIT_SP, writes: BIT_SP }); // RTS
+        assert_eq!(ud(0x40), UseDef { reads: BIT_SP, writes: BIT_C | BIT_Z | BIT_N | BIT_V | BIT_SP }); // RTI
+        assert_eq!(ud(0x4c), no); // JMP abs
+        assert_eq!(ud(0x18), UseDef { reads: 0, writes: BIT_C }); // CLC
+        assert_eq!(ud(0x38), UseDef { reads: 0, writes: BIT_C }); // SEC
+        assert_eq!(ud(0xb8), UseDef { reads: 0, writes: BIT_V }); // CLV
+        assert_eq!(ud(0xea), no); // NOP
+        assert_eq!(reg_use_def(opcode_for(Cmos65, 0x64)), no); // STZ zp (65C02)
+        assert_eq!(reg_use_def(opcode_for(Cmos65, 0x0f)), no); // BBR zp
+    }
+
+    #[test]
+    fn reg_use_def_txs_sets_no_flags() {
+        // The classic TXS exception: SP written, flags untouched.
+        let d = ud(0x9a);
+        assert_eq!(d.writes & (BIT_Z | BIT_N | BIT_C | BIT_V), 0);
+        assert_eq!(d.writes, BIT_SP);
+    }
+
+    #[test]
+    fn mem_access_modes() {
+        use MemRef::{AnyAbs, AnyZp, Exact, Page};
+        let acc = |b: u8, bytes: &[u8]| mem_access(opcode(b), bytes);
+        assert_eq!(acc(0xa5, &[0xa5, 0x20]), MemAccess { reads: vec![Exact(0x20)], writes: vec![] });
+        assert_eq!(acc(0x85, &[0x85, 0x20]), MemAccess { reads: vec![], writes: vec![Exact(0x20)] });
+        assert_eq!(acc(0xe6, &[0xe6, 0x20]), MemAccess { reads: vec![Exact(0x20)], writes: vec![Exact(0x20)] }); // INC zp (RMW)
+        assert_eq!(acc(0x95, &[0x95, 0x20]), MemAccess { reads: vec![], writes: vec![AnyZp] }); // STA zp,X
+        assert_eq!(acc(0xbd, &[0xbd, 0x34, 0x12]), MemAccess { reads: vec![Page(0x1234)], writes: vec![] }); // LDA abs,X
+        assert_eq!(acc(0x9d, &[0x9d, 0x34, 0x12]), MemAccess { reads: vec![], writes: vec![Page(0x1234)] }); // STA abs,X
+        // (aa,x): pointer is a data-dependent zp read + data-dependent target.
+        assert_eq!(acc(0xa1, &[0xa1, 0x20]), MemAccess { reads: vec![AnyZp, AnyAbs], writes: vec![] });
+        // (aa),y: pointer is an exact zp read + data-dependent target.
+        assert_eq!(acc(0xb1, &[0xb1, 0x20]), MemAccess { reads: vec![Exact(0x20), AnyAbs], writes: vec![] });
+        assert_eq!(acc(0x91, &[0x91, 0x20]), MemAccess { reads: vec![Exact(0x20)], writes: vec![AnyAbs] }); // STA (aa),y
+        // JMP/JSR absolute targets are not memory reads.
+        assert_eq!(acc(0x4c, &[0x4c, 0x00, 0x80]), MemAccess::default());
+        assert_eq!(acc(0x20, &[0x20, 0x00, 0x80]), MemAccess::default());
+        // JMP (abs) reads the pointer.
+        assert_eq!(acc(0x6c, &[0x6c, 0x34, 0x12]), MemAccess { reads: vec![Exact(0x1234)], writes: vec![] });
+        // Immediate/implied/branch: no memory access.
+        assert_eq!(acc(0xa9, &[0xa9, 0x42]), MemAccess::default());
+        assert_eq!(acc(0xea, &[0xea]), MemAccess::default());
+        assert_eq!(acc(0xd0, &[0xd0, 0x02]), MemAccess::default());
+        // 65C02 bit ops and (zp).
+        use CpuVariant::Cmos65;
+        assert_eq!(
+            mem_access(opcode_for(Cmos65, 0x07), &[0x07, 0x20]), // RMB zp
+            MemAccess { reads: vec![Exact(0x20)], writes: vec![Exact(0x20)] }
+        );
+        assert_eq!(
+            mem_access(opcode_for(Cmos65, 0x0f), &[0x0f, 0x20, 0x02]), // BBR zp
+            MemAccess { reads: vec![Exact(0x20)], writes: vec![] }
+        );
+        assert_eq!(
+            mem_access(opcode_for(Cmos65, 0xb2), &[0xb2, 0x20]), // LDA (zp)
+            MemAccess { reads: vec![Exact(0x20), AnyAbs], writes: vec![] }
+        );
+    }
+
+    #[test]
+    fn use_def_defined_for_every_opcode_and_variant() {
+        // Every documented (legal, or BRK) opcode in both
+        // variants has a family-derived mask — i.e. does not
+        // fall into the undocumented catch-all.
+        for variant in [CpuVariant::Nmos, CpuVariant::Cmos65] {
+            for byte in 0..=255u8 {
+                let op = opcode_for(variant, byte);
+                if op.legal || op.mnemonic == "BRK" {
+                    let d = reg_use_def(op);
+                    assert!(
+                        !(d.reads == 0xff && d.writes == 0xff),
+                        "{byte:#04x} {} fell into the catch-all",
+                        op.mnemonic
+                    );
+                }
+            }
+        }
+        // Indexed/indirect classification.
+        assert!(!AddrMode::ZeroPage.is_indexed_or_indirect());
+        assert!(!AddrMode::Absolute.is_indexed_or_indirect());
+        assert!(!AddrMode::Immediate.is_indexed_or_indirect());
+        assert!(AddrMode::ZeroPageX.is_indexed_or_indirect());
+        assert!(AddrMode::AbsoluteX.is_indexed_or_indirect());
+        assert!(AddrMode::IndirectX.is_indexed_or_indirect());
+        assert!(AddrMode::IndirectY.is_indexed_or_indirect());
+        assert!(AddrMode::ZeroPageIndirect.is_indexed_or_indirect());
+        assert!(AddrMode::Indirect.is_indexed_or_indirect());
     }
 }

@@ -19,7 +19,11 @@ pub mod vector;
 
 pub use canon::{canonicalize, canonicalize_for};
 pub use executor::{Executor, SimError, MAX_CYCLES, MAX_STEPS};
-pub use opcode::{disassemble, disassemble_for, disassemble_fragment, disassemble_fragment_for, opcode, opcode_for, CpuVariant};
+pub use opcode::{
+    disassemble, disassemble_for, disassemble_fragment, disassemble_fragment_for, mem_access,
+    opcode, opcode_for, reg_use_def, CpuVariant, MemAccess, MemRef, UseDef,
+    BIT_A, BIT_C, BIT_N, BIT_SP, BIT_V, BIT_X, BIT_Y, BIT_Z,
+};
 pub use validate::{discover_boundaries, validate_fragment, validate_fragment_for};
 pub use fingerprint::{
     cluster_id, fingerprints, is_boring, is_too_much, noop_fingerprints, Fingerprint, Outputs,
