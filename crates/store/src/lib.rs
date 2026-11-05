@@ -32,7 +32,10 @@ impl fmt::Display for StoreError {
             StoreError::Sqlite(e) => write!(f, "sqlite: {e}"),
             StoreError::Io(e) => write!(f, "io: {e}"),
             StoreError::MissingSchema => {
-                write!(f, "database has no fragments table (run with --create first)")
+                write!(
+                    f,
+                    "database has no fragments table (run with --create first)"
+                )
             }
         }
     }
@@ -179,7 +182,14 @@ impl Store {
                live_classes TEXT NOT NULL,
                truncated INTEGER NOT NULL,
                PRIMARY KEY (fragid, filename, offset)
-             ) WITHOUT ROWID;",
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS rules(
+               cluster_id INTEGER PRIMARY KEY,
+               level TEXT NOT NULL,
+               inputs TEXT NOT NULL,
+               method TEXT NOT NULL,
+               counterexample TEXT
+             );",
         )?;
         Ok(())
     }
@@ -216,7 +226,10 @@ impl Store {
         if exists == 0 {
             return Err(StoreError::MissingSchema);
         }
-        self.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)", [key, value])?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
+            [key, value],
+        )?;
         Ok(())
     }
 
@@ -224,7 +237,9 @@ impl Store {
     /// in `meta` (`"nmos"` / `"65c02"`). Databases created before
     /// variants existed have no key and count as `nmos`.
     pub fn db_variant(&self) -> Result<String> {
-        Ok(self.get_meta("variant")?.unwrap_or_else(|| "nmos".to_string()))
+        Ok(self
+            .get_meta("variant")?
+            .unwrap_or_else(|| "nmos".to_string()))
     }
 
     /// Insert one record (in its own implicit transaction).
@@ -366,22 +381,19 @@ impl Store {
                  ORDER BY len DESC, cycles_min ASC, id ASC"
             );
             let mut stmt = self.conn.prepare(&sql)?;
-            let rows = stmt.query_map(
-                rusqlite::params_from_iter(ids.iter()),
-                |r| {
-                    Ok(FragmentHit {
-                        id: r.get(0)?,
-                        insns: r.get(1)?,
-                        len: r.get(2)?,
-                        cycles_min: r.get(3)?,
-                        cycles_max: r.get(4)?,
-                        n_inputs: r.get(5)?,
-                        n_outputs: r.get(6)?,
-                        cluster_id: r.get(7)?,
-                        sources: Vec::new(),
-                    })
-                },
-            )?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter()), |r| {
+                Ok(FragmentHit {
+                    id: r.get(0)?,
+                    insns: r.get(1)?,
+                    len: r.get(2)?,
+                    cycles_min: r.get(3)?,
+                    cycles_max: r.get(4)?,
+                    n_inputs: r.get(5)?,
+                    n_outputs: r.get(6)?,
+                    cluster_id: r.get(7)?,
+                    sources: Vec::new(),
+                })
+            })?;
             for r in rows {
                 hits.push(r?);
             }
@@ -429,7 +441,11 @@ impl Store {
         let mut out: Vec<ClusterRecord> = Vec::new();
         for (cluster_id, member) in flat {
             if out.last().map(|c: &ClusterRecord| c.cluster_id) != Some(cluster_id) {
-                out.push(ClusterRecord { cluster_id, fingerprint: Fingerprint::new(), members: Vec::new() });
+                out.push(ClusterRecord {
+                    cluster_id,
+                    fingerprint: Fingerprint::new(),
+                    members: Vec::new(),
+                });
             }
             out.last_mut().unwrap().members.push(member);
         }
@@ -468,9 +484,9 @@ impl Store {
 
     /// All `(filename, offset)` provenance rows for a fragment id.
     pub fn sources_for(&self, fragid: i64) -> Result<Vec<(String, i64)>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT filename, offset FROM sources WHERE fragid = ? ORDER BY filename, offset")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT filename, offset FROM sources WHERE fragid = ? ORDER BY filename, offset",
+        )?;
         let rows = stmt.query_map(params![fragid], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let mut out = Vec::new();
         for r in rows {
@@ -560,6 +576,23 @@ impl Store {
     }
 }
 
+/// One promotion verdict (DESIGN-phase2.md §3): the
+/// equivalence domain `inputs` over which all cluster members
+/// agree, and how it was established. `level` is one of
+/// `"exhaustive"`, `"dense"`, or `"refuted"`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rule {
+    pub cluster_id: i64,
+    pub level: String,
+    /// The domain `D`: CSV of [`Symbol::as_str`] tokens plus the
+    /// literal `"SP"` when the stack pointer is in the domain.
+    pub inputs: Vec<String>,
+    /// How the verdict was reached, e.g. `"exhaustive:131072"`.
+    pub method: String,
+    /// Human-readable counterexample, present iff refuted.
+    pub counterexample: Option<String>,
+}
+
 /// One liveness context row: the live-out set of one
 /// occurrence (DESIGN-phase2.md §2).
 pub struct ContextRecord {
@@ -572,11 +605,77 @@ pub struct ContextRecord {
 }
 
 fn encode_syms(syms: &[Symbol]) -> String {
-    syms.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(",")
+    syms.iter()
+        .map(|s| s.as_str())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+impl Store {
+    /// Record a promotion verdict (upsert). Raises
+    /// `MissingSchema` if the database predates the `rules`
+    /// table (open() upgrades in place, so this is defensive).
+    pub fn record_rule(&self, rule: &Rule) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO rules (cluster_id, level, inputs, method, counterexample) 
+             VALUES (?, ?, ?, ?, ?)",
+            params![
+                rule.cluster_id,
+                rule.level,
+                rule.inputs.join(","),
+                rule.method,
+                rule.counterexample,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The promotion verdict for one cluster, if any.
+    pub fn rule_for_cluster(&self, cluster_id: i64) -> Result<Option<Rule>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT level, inputs, method, counterexample FROM rules WHERE cluster_id = ?",
+        )?;
+        let mut rows = stmt.query(params![cluster_id])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(Rule {
+                cluster_id,
+                level: row.get(0)?,
+                inputs: decode_tokens(&row.get::<_, String>(1)?),
+                method: row.get(2)?,
+                counterexample: row.get(3)?,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    /// All recorded promotion verdicts.
+    pub fn all_rules(&self) -> Result<Vec<Rule>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT cluster_id, level, inputs, method, counterexample FROM rules ORDER BY cluster_id")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Rule {
+                cluster_id: r.get(0)?,
+                level: r.get(1)?,
+                inputs: decode_tokens(&r.get::<_, String>(2)?),
+                method: r.get(3)?,
+                counterexample: r.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
 }
 
 fn encode_classes(classes: &[LiveClass]) -> String {
-    classes.iter().map(|c| c.tag()).collect::<Vec<_>>().join(",")
+    classes
+        .iter()
+        .map(|c| c.tag())
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn decode_syms(text: &str) -> Vec<Symbol> {
@@ -591,6 +690,13 @@ fn decode_classes(text: &str) -> Vec<LiveClass> {
         return Vec::new();
     }
     text.split(',').filter_map(LiveClass::from_tag).collect()
+}
+
+fn decode_tokens(text: &str) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    text.split(',').map(|t| t.to_string()).collect()
 }
 
 // `query_row(...).optional()` needs this trait in scope.
@@ -688,10 +794,16 @@ mod tests {
     #[test]
     fn query_intersects_prints_and_keeps_provenance() {
         let mut store = Store::open_in_memory().unwrap();
-        store.insert_record(&record_with_a(vec![0xa9, 0x42], "a.bin", 0, 0x42)).unwrap();
-        store.insert_record(&record_with_a(vec![0xa9, 0x99], "b.bin", 5, 0x99)).unwrap();
+        store
+            .insert_record(&record_with_a(vec![0xa9, 0x42], "a.bin", 0, 0x42))
+            .unwrap();
+        store
+            .insert_record(&record_with_a(vec![0xa9, 0x99], "b.bin", 5, 0x99))
+            .unwrap();
         // Same bytes as the first fragment: dedup, second source.
-        store.insert_record(&record_with_a(vec![0xa9, 0x42], "c.bin", 9, 0x42)).unwrap();
+        store
+            .insert_record(&record_with_a(vec![0xa9, 0x42], "c.bin", 9, 0x42))
+            .unwrap();
 
         let vecs = test_vectors();
         let mut fp: Fingerprint = BTreeMap::new();
@@ -705,16 +817,25 @@ mod tests {
         let mut fp2: Fingerprint = BTreeMap::new();
         fp2.insert(Symbol::Zp(0x20), vec![0x00; vecs.len()]);
         assert!(store.query_by_fingerprint(&fp2, None).unwrap().is_empty());
-        assert!(store.query_by_fingerprint(&Fingerprint::new(), None).unwrap().is_empty());
+        assert!(store
+            .query_by_fingerprint(&Fingerprint::new(), None)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
     fn export_groups_by_cluster_with_freq() {
         let mut store = Store::open_in_memory().unwrap();
-        store.insert_record(&record_with_a(vec![0xa9, 0x42], "a.bin", 0, 0x42)).unwrap();
+        store
+            .insert_record(&record_with_a(vec![0xa9, 0x42], "a.bin", 0, 0x42))
+            .unwrap();
         // Distinct bytes, identical fingerprint -> same cluster.
-        store.insert_record(&record_with_a(vec![0xa9, 0x42, 0xea], "b.bin", 3, 0x42)).unwrap();
-        store.insert_record(&record_with_a(vec![0xa9, 0x99], "a.bin", 7, 0x99)).unwrap();
+        store
+            .insert_record(&record_with_a(vec![0xa9, 0x42, 0xea], "b.bin", 3, 0x42))
+            .unwrap();
+        store
+            .insert_record(&record_with_a(vec![0xa9, 0x99], "a.bin", 7, 0x99))
+            .unwrap();
         let clusters = store.export_clusters().unwrap();
         assert_eq!(clusters.len(), 2);
         let big = clusters.iter().find(|c| c.members.len() == 1).unwrap();
@@ -722,13 +843,17 @@ mod tests {
         let shared = clusters.iter().find(|c| c.members.len() == 2).unwrap();
         assert!(shared.members.iter().all(|m| m.freq == 1));
         assert_eq!(shared.fingerprint[&Symbol::A], vec![0x42; 16]);
-        store.record_cluster_best(shared.cluster_id, shared.members[0].fragid).unwrap();
+        store
+            .record_cluster_best(shared.cluster_id, shared.members[0].fragid)
+            .unwrap();
     }
 
     #[test]
     fn contexts_roundtrip() {
         let mut store = Store::open_in_memory().unwrap();
-        let (id, _, _) = store.insert_record(&record(vec![0xa9, 0x01], "a.bin", 0)).unwrap();
+        let (id, _, _) = store
+            .insert_record(&record(vec![0xa9, 0x01], "a.bin", 0))
+            .unwrap();
         store
             .insert_contexts(&[ContextRecord {
                 fragid: id,

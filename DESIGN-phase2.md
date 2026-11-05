@@ -1,6 +1,7 @@
 # Phase 2 Designs: Liveness-Aware Contexts & Trusted-Rule Promotion
 
-**Status:** Design (not yet implemented)
+**Status:** Implemented (§1 use/def ✓, §2 liveness ✓, §3 promotion ✓).
+The §4 optimizer composition deliberately remains a follow-up.
 **Date:** 2026-11-05
 **Audience:** implementers of the remaining Phase 2 items in `DESIGN.md` §12
 **Companion to:** `DESIGN.md` (architecture, M1–M4, completed Phase 2 items)
@@ -134,19 +135,18 @@ bytes `C`, address map `M: original addr → canonical addr`):
 > a bounded forward window.
 
 The forward scan starts at the fragment end and decodes
-instructions until one of:
-
-- a **barrier**: unconditional `JMP` abs, `JSR`, `RTS`, `RTI`,
-  `BRK` (analysis cannot see past it) → stop, not truncated;
-- the **window is exhausted** (`LIVENESS_WINDOW = 64` bytes,
-  tune after measuring) → stop, `truncated = true`;
-- end of file → stop, not truncated.
-
-Within the window, track use/def (§1) in the **original address
-space**: first reads of an address/register/flag before any
-write mark it live; writes kill. Indexed reads conservatively
-mark the whole canonical page-class live; indirect reads mark
-the pointer (zp, exact) and the target class live.
+instructions over a worklist of offsets within the first
+`LIVENESS_WINDOW = 64` bytes. Conditional branches enqueue
+both fall-through and taken paths; paths merge by
+intersection (must-analysis: a symbol is live only if read
+before being written on *every* path). The analysis marks
+`truncated = true` when: control leaves the visible stream
+(unconditional `JMP`, `JSR`, `RTS`, `RTI`, `BRK` — values may
+be observed by unseen callers/callees, so all candidates are
+also marked live), a branch target falls outside the window,
+an illegal opcode or truncated instruction is met, or the
+window is exhausted. Reaching end-of-file ends analysis
+cleanly (not truncated).
 
 Original addresses are then translated to canonical symbols
 through `M`. (Registers/flags need no translation.)
@@ -174,17 +174,22 @@ through `M`. (Registers/flags need no translation.)
 
 ```sql
 CREATE TABLE contexts (
-    fragid     INTEGER NOT NULL REFERENCES fragments(id),
-    filename   TEXT NOT NULL,
-    offset     INTEGER NOT NULL,
-    live_syms  TEXT NOT NULL,   -- CSV of Symbol::as_str, e.g. 'A,z20,C'
-    truncated  INTEGER NOT NULL, -- 1 = window exhausted (lower bound only)
+    fragid       INTEGER NOT NULL REFERENCES fragments(id),
+    filename     TEXT NOT NULL,
+    offset       INTEGER NOT NULL,
+    live_syms    TEXT NOT NULL,   -- CSV of Symbol::as_str, e.g. 'A,z20,C'
+    live_classes TEXT NOT NULL,   -- CSV of LiveClass tags, e.g. 'n03,zp'
+    truncated    INTEGER NOT NULL, -- 1 = truncated (lower bound only)
     PRIMARY KEY (fragid, filename, offset)
 ) WITHOUT ROWID;
 ```
 
-`live_syms` uses the same text serialization as `prints.sym`
-(consistency; sizes are small — a handful of symbols per site).
+`live_syms` uses the same text serialization as `prints.sym`;
+`live_classes` holds the data-dependent classes (`zp`/`abs`/
+`n03`) that concrete symbols alone cannot express, so a
+requested `IndexedAbs(p, off)` is satisfied by a live `n{p:02x}`
+class. Old databases gain the table automatically on `open`
+(the same in-place upgrade as `meta`).
 
 ### 2.5 Semantics of `truncated`
 
@@ -250,7 +255,7 @@ choice is explicit and auditable.
 | Per-fragid (site-independent) liveness | Same canonical fragment occurs at many sites with different following code. Union over sites is conservative but loses rewrite soundness; intersection is unsound. |
 | Scan-integrated computation | Couples liveness cost to every scan and bloats every DB even when unused; the corpus is already reread cheaply via provenance. Post-pass wins. |
 
-### 2.9 Milestones & tests
+### 2.9 Milestones & tests — ✅ done
 
 - **L1**: use/def table (§1) + unit tests.
 - **L2**: `core::liveness::live_out(original_frag, following,
@@ -437,7 +442,17 @@ CREATE TABLE rules (
   + `clusters` column + idempotent-rerun test.
 - **P5**: benchmark + budget tuning; report exhaustive-mass
   coverage on a real corpus (informs whether SMT is ever
-  needed — §3.9).
+  needed — §3.9). DONE: measured executor throughput
+  (~290k runs/sec/thread, run-only; the dense tier uses
+  poke/restore on precomputed base images — recomputing a
+  64 KiB ramp per sample measured only 2.3k runs/sec, ~100x
+  slower than the run itself). On the golden+framebuffer
+  fixtures: 137 exhaustive / 968 dense / 2 refuted of 1,107
+  clusters attempted — the exhaustive tier covers ~12% of
+  clusters (indexed/indirect/denser-domain fragments fall to
+  dense), and the 2 refutations are real v2-vector blind
+  spots (`A=0x7f, C=1` → `V` differs), closed by SMT only
+  if dense-sample refutations keep showing through.
 
 ---
 
@@ -464,7 +479,9 @@ They are independently useful, and compose at the optimizer:
 
 Sequencing: §1 (shared) → liveness L2–L5 and promotion P2–P4 in
 either order (they touch different modules) → composition
-last.
+last. (Done: §1+L2..L5+P2..P5 implemented; composition — subset
+rewriting in `optimize` driven by trusted rules + live-out —
+is the remaining follow-up.)
 
 ---
 
@@ -492,7 +509,9 @@ last.
 1. **Liveness window size** (`64` proposed) — measure hit rate of
    `truncated` on a real corpus before finalizing.
 2. **Promotion budgets** (`2^20` exhaustive, `2^18` dense) —
-   set after measuring executor throughput (§3.6).
+   measured (§3.9 P5): a worst-case 2^20 exhaustive cluster
+   costs ~7s single-threaded; dense ~25k samples/2-member
+   cluster ~2.6s. Kept as proposed.
 3. **Should `liveness`/`promote` be one command** (`analyze`)
    or two? Two is proposed, matching `export`/`optimize`'s
    one-verb-per-pass style.

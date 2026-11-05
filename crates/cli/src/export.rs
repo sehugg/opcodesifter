@@ -73,7 +73,10 @@ fn cluster_inputs(members: &[ClusterMember], variant: CpuVariant) -> BTreeSet<Sy
                 Err(_) => {
                     // Stored fragments succeeded at scan time and
                     // execution is deterministic; this is defensive.
-                    eprintln!("warning: fragment {} failed re-execution during export", m.fragid);
+                    eprintln!(
+                        "warning: fragment {} failed re-execution during export",
+                        m.fragid
+                    );
                     break;
                 }
             }
@@ -91,7 +94,9 @@ fn liveness_histogram(
 ) -> Result<Option<serde_json::Value>, String> {
     use std::collections::BTreeMap;
     let ids: Vec<i64> = members.iter().map(|m| m.fragid).collect();
-    let contexts = store.contexts_for_fragids(&ids).map_err(|e| e.to_string())?;
+    let contexts = store
+        .contexts_for_fragids(&ids)
+        .map_err(|e| e.to_string())?;
     if contexts.is_empty() {
         return Ok(None);
     }
@@ -125,10 +130,28 @@ fn liveness_histogram(
 }
 
 pub fn export_jsonl(store: &Store, out_path: &Path) -> Result<ExportSummary, String> {
+    export_jsonl_inner(store, out_path, false)
+}
+
+/// JSONL export of *trusted* clusters only (`rules` level
+/// `exhaustive` or `dense`, DESIGN-phase2.md §3.7).
+pub fn export_trusted(store: &Store, out_path: &Path) -> Result<ExportSummary, String> {
+    export_jsonl_inner(store, out_path, true)
+}
+
+fn export_jsonl_inner(
+    store: &Store,
+    out_path: &Path,
+    trusted_only: bool,
+) -> Result<ExportSummary, String> {
     let clusters = store.export_clusters().map_err(|e| e.to_string())?;
     let mut file = std::fs::File::create(out_path)
         .map_err(|e| format!("cannot create {}: {e}", out_path.display()))?;
-    let mut summary = ExportSummary { clusters: clusters.len(), members: 0, pareto_members: 0 };
+    let mut summary = ExportSummary {
+        clusters: clusters.len(),
+        members: 0,
+        pareto_members: 0,
+    };
 
     for cluster in &clusters {
         summary.members += cluster.members.len();
@@ -138,6 +161,18 @@ pub fn export_jsonl(store: &Store, out_path: &Path) -> Result<ExportSummary, Str
             store
                 .record_cluster_best(cluster.cluster_id, best.fragid)
                 .map_err(|e| e.to_string())?;
+        }
+        let rule = store
+            .rule_for_cluster(cluster.cluster_id)
+            .map_err(|e| e.to_string())?;
+        if trusted_only {
+            let trusted = matches!(
+                rule.as_ref().map(|r| r.level.as_str()),
+                Some("exhaustive") | Some("dense")
+            );
+            if !trusted {
+                continue;
+            }
         }
         let variant = store
             .db_variant()
@@ -154,7 +189,9 @@ pub fn export_jsonl(store: &Store, out_path: &Path) -> Result<ExportSummary, Str
                 .map(|(sym, col)| {
                     (
                         sym.as_str(),
-                        serde_json::Value::Array(col.iter().map(|b| serde_json::json!(*b)).collect()),
+                        serde_json::Value::Array(
+                            col.iter().map(|b| serde_json::json!(*b)).collect(),
+                        ),
                     )
                 })
                 .collect(),
@@ -165,6 +202,7 @@ pub fn export_jsonl(store: &Store, out_path: &Path) -> Result<ExportSummary, Str
             "inputs": inputs.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
             "outputs": cluster.fingerprint.keys().map(|s| s.as_str()).collect::<Vec<_>>(),
             "liveness_freq": liveness,
+            "proof": proof_json(&rule),
             "pareto": pareto.iter().map(|m| serde_json::json!({
                 "fragid": m.fragid,
                 "insns": m.insns,
@@ -177,14 +215,44 @@ pub fn export_jsonl(store: &Store, out_path: &Path) -> Result<ExportSummary, Str
         });
         writeln!(file, "{obj}").map_err(|e| format!("write failed: {e}"))?;
     }
+    if trusted_only {
+        // Skipped clusters were never accumulated; correct the
+        // upfront count to the number of lines written.
+        summary.clusters = count_lines(out_path);
+    }
     Ok(summary)
+}
+
+fn count_lines(out_path: &Path) -> usize {
+    std::fs::read_to_string(out_path)
+        .map(|s| s.lines().count())
+        .unwrap_or(0)
+}
+
+/// Promotion verdict (DESIGN-phase2.md §3.7): the domain and
+/// method for verified clusters, the counterexample for
+/// refuted ones, `null` when promotion has not run.
+fn proof_json(rule: &Option<opcodesifter_store::Rule>) -> serde_json::Value {
+    match rule {
+        Some(r) if r.level != "refuted" => serde_json::json!({
+            "level": r.level,
+            "domain": r.inputs,
+            "method": r.method,
+        }),
+        Some(r) => serde_json::json!({
+            "level": "refuted",
+            "domain": r.inputs,
+            "counterexample": r.counterexample,
+        }),
+        None => serde_json::Value::Null,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use opcodesifter_core::provenance::Provenance;
     use opcodesifter_core::fingerprint::Fingerprint;
+    use opcodesifter_core::provenance::Provenance;
     use opcodesifter_store::FragmentRecord;
     use std::collections::BTreeMap;
 
@@ -203,11 +271,11 @@ mod tests {
     #[test]
     fn pareto_drops_dominated() {
         let members = vec![
-            member(1, 4, 6),  // pareto
-            member(2, 6, 8),  // dominated by 1
-            member(3, 6, 4),  // pareto (fewer cycles, more bytes)
-            member(4, 4, 6),  // tie with 1: both kept
-            member(5, 8, 4),  // dominated by 3 (more bytes, same cycles)
+            member(1, 4, 6), // pareto
+            member(2, 6, 8), // dominated by 1
+            member(3, 6, 4), // pareto (fewer cycles, more bytes)
+            member(4, 4, 6), // tie with 1: both kept
+            member(5, 8, 4), // dominated by 3 (more bytes, same cycles)
         ];
         let ids: Vec<i64> = pareto_members(&members).iter().map(|m| m.fragid).collect();
         assert_eq!(ids, vec![1, 3, 4]);
@@ -231,7 +299,10 @@ mod tests {
             })
             .unwrap();
         let dir = std::env::temp_dir();
-        let path = dir.join(format!("opcodesifter-export-test-{}.jsonl", std::process::id()));
+        let path = dir.join(format!(
+            "opcodesifter-export-test-{}.jsonl",
+            std::process::id()
+        ));
         let summary = export_jsonl(&store, &path).unwrap();
         assert_eq!(summary.clusters, 1);
         let text = std::fs::read_to_string(&path).unwrap();
@@ -298,7 +369,10 @@ mod tests {
             ])
             .unwrap();
         let dir = std::env::temp_dir();
-        let path = dir.join(format!("opcodesifter-export-liveness-{}.jsonl", std::process::id()));
+        let path = dir.join(format!(
+            "opcodesifter-export-liveness-{}.jsonl",
+            std::process::id()
+        ));
         export_jsonl(&store, &path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         let v: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
@@ -307,5 +381,77 @@ mod tests {
         assert!((v["liveness_freq"]["classes"]["zp"].as_f64().unwrap() - 0.5).abs() < 1e-9);
         assert!((v["liveness_freq"]["truncated_frac"].as_f64().unwrap() - 0.5).abs() < 1e-9);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn export_trusted_skips_unverified_and_carries_proof() {
+        use opcodesifter_store::Rule;
+        let mut store = Store::open_in_memory().unwrap();
+        let vecs = test_vectors();
+        // One verified cluster (A=reg out), one unverified.
+        let mut fp: Fingerprint = BTreeMap::new();
+        fp.insert(Symbol::A, vecs.iter().map(|v| v.registers().a).collect());
+        let (id, _, _) = store
+            .insert_record(&FragmentRecord {
+                insns: vec![0xea, 0xea],
+                cycles_min: 0,
+                cycles_max: 0,
+                n_inputs: 0,
+                fingerprint: fp.clone(),
+                provenance: Provenance::new("x.bin", 0),
+            })
+            .unwrap();
+        let cid = opcodesifter_core::cluster_id(&fp) as i64;
+        let _ = id;
+        store
+            .record_rule(&Rule {
+                cluster_id: cid,
+                level: "exhaustive".to_string(),
+                inputs: vec!["A".to_string(), "SP".to_string()],
+                method: "exhaustive:65536".to_string(),
+                counterexample: None,
+            })
+            .unwrap();
+        // Unverified cluster: second fragment, no rule.
+        let mut fp2: Fingerprint = BTreeMap::new();
+        fp2.insert(Symbol::Z, vecs.iter().map(|_| 1u8).collect());
+        store
+            .insert_record(&FragmentRecord {
+                insns: vec![0x0a, 0xea],
+                cycles_min: 0,
+                cycles_max: 0,
+                n_inputs: 0,
+                fingerprint: fp2,
+                provenance: Provenance::new("x.bin", 2),
+            })
+            .unwrap();
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "opcodesifter-export-trusted-{}.jsonl",
+            std::process::id()
+        ));
+        let summary = export_trusted(&store, &path).unwrap();
+        assert_eq!(summary.clusters, 1);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let v: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(v["proof"]["level"], "exhaustive");
+        assert_eq!(v["proof"]["domain"], serde_json::json!(["A", "SP"]));
+        // The full export carries proof fields too (null for
+        // unverified clusters).
+        let path2 = dir.join(format!(
+            "opcodesifter-export-all-{}.jsonl",
+            std::process::id()
+        ));
+        export_jsonl(&store, &path2).unwrap();
+        let text2 = std::fs::read_to_string(&path2).unwrap();
+        assert_eq!(text2.lines().count(), 2);
+        for line in text2.lines() {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert!(v.get("proof").is_some());
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&path2);
     }
 }

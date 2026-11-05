@@ -146,6 +146,55 @@ reported, never applied):
 opcodesifter optimize --db 6502.db --out rewritten.bin --json report.json target.bin
 ~~~
 
+Liveness-aware contexts
+=======================
+
+Each stored fragment occurrence is annotated with the symbols it
+leaves *live-out*: what code following the occurrence reads before
+redefining it. Run the post-pass after scanning (it rereads the
+corpus files via the recorded provenance — no rescanning):
+
+~~~
+opcodesifter liveness --db 6502.db
+~~~
+
+Results land in the `contexts` table (per-occurrence live sets, plus
+`truncated` when the forward window of 64 bytes runs out — those
+sites are treated as unknown, never as empty). Two consumers:
+
+- `query --live-out A,z20` keeps only hits with at least one
+  non-truncated context covering those symbols (errors if the pass
+  has not run).
+- `export` gains a per-cluster `liveness_freq` histogram (fraction
+  of occurrences where each symbol/class is live-out, and the
+  truncated fraction), `null` when the pass has not run.
+
+Trusted-rule promotion
+======================
+
+Fingerprints are only candidates: two fragments can agree on all 16
+test vectors and still differ elsewhere. `promote` proves cluster
+equivalence over an explicit domain instead — every assignment to
+the domain (register/flag reads from the static use/def tables plus
+exact memory references), checking that all members execute,
+agree on every output, and agree on the final-SP class:
+
+~~~
+opcodesifter promote --db 6502.db [--max-clusters N --freq-min N --level exhaustive|dense]
+~~~
+
+Two tiers (DESIGN-phase2.md §3): **exhaustive** when the domain is
+≤ 2^20 assignments and no member uses indexed/indirect addressing
+(the touched byte would fall outside any scalar domain);
+**dense** otherwise — corner fills, single-dimension sweeps, and
+uniform samples (2^18 total) over rotated base patterns. Verdicts
+land in the `rules` table: `exhaustive`/`dense` with the recorded
+domain and method, or `refuted` with a counterexample assignment
+(the first real refutations found a v2 blind spot: `A=0x7f, C=1`
+where `V` disagrees). Reruns skip already-verified clusters.
+`export --trusted` emits only verified clusters, each with a
+`proof` field (`level`, `domain`, `method`).
+
 Other commands: `opcodesifter disasm a9428520` prints a disassembly
 of hex bytes.
 
@@ -153,7 +202,7 @@ Development
 ===========
 
 ~~~
-cargo test --workspace     # 66 tests
+cargo test --workspace     # 108 tests
 ~~~
 
 Fixtures in `testdata/`: `sample.bin`, `golden.bin` (ADC/LDA math

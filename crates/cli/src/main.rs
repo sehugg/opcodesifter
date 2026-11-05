@@ -3,16 +3,21 @@
 //! Exit codes (DESIGN.md §10): 0 ok, 1 usage/query error, 2 scan error.
 
 use clap::{Parser, Subcommand};
+use opcodesifter_cli::export::{export_jsonl, export_trusted};
 use opcodesifter_cli::liveness::run_liveness;
+use opcodesifter_cli::promote::{run_promote, LevelFilter, PromoteOptions};
 use opcodesifter_cli::query::{apply_live_out, parse_spec, run_query};
 use opcodesifter_cli::scan::{scan_files, ScanOptions};
-use opcodesifter_core::opcode::disassemble_fragment;
 use opcodesifter_core::fingerprint::Symbol;
+use opcodesifter_core::opcode::disassemble_fragment;
 use opcodesifter_store::Store;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "opcodesifter", about = "Mine 6502 corpora for reusable, behaviorally-fingerprinted snippets")]
+#[command(
+    name = "opcodesifter",
+    about = "Mine 6502 corpora for reusable, behaviorally-fingerprinted snippets"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -88,6 +93,30 @@ enum Cmd {
         /// Output .jsonl file (one object per cluster).
         #[arg(long)]
         out: PathBuf,
+        /// Export only clusters with a verified promotion rule
+        /// (`exhaustive` or `dense`), with the proof included.
+        #[arg(long)]
+        trusted: bool,
+    },
+    /// Trusted-rule promotion (DESIGN-phase2.md §3.9 P4): prove
+    /// cluster equivalence over explicit domains and record
+    /// the verdicts in the `rules` table.
+    Promote {
+        /// SQLite database path.
+        #[arg(long)]
+        db: PathBuf,
+        /// Worker threads (default: rayon default = #CPUs).
+        #[arg(long)]
+        jobs: Option<usize>,
+        /// Only verify clusters with summed member freq >= this.
+        #[arg(long)]
+        freq_min: Option<i64>,
+        /// Verify at most this many clusters (highest freq first).
+        #[arg(long)]
+        max_clusters: Option<usize>,
+        /// Tier to attempt: "all" (default), "exhaustive", or "dense".
+        #[arg(long)]
+        level: Option<String>,
     },
     /// Disassemble hex bytes.
     Disasm {
@@ -141,7 +170,17 @@ fn hex_bytes(text: &str) -> Result<Vec<u8>, String> {
 fn main() {
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Scan { db, create, verbose, jobs, min_len, max_len, variant, decode_first, files } => {
+        Cmd::Scan {
+            db,
+            create,
+            verbose,
+            jobs,
+            min_len,
+            max_len,
+            variant,
+            decode_first,
+            files,
+        } => {
             if min_len > max_len || min_len == 0 {
                 eprintln!("error: require 1 <= --min-len <= --max-len");
                 std::process::exit(2);
@@ -183,7 +222,13 @@ fn main() {
                 }
             }
         }
-        Cmd::Query { db, disasm, limit, live_out: live_out_text, spec } => {
+        Cmd::Query {
+            db,
+            disasm,
+            limit,
+            live_out: live_out_text,
+            spec,
+        } => {
             let live_out: Option<Vec<Symbol>> = match live_out_text {
                 Some(text) => {
                     let mut syms = Vec::new();
@@ -256,7 +301,9 @@ fn main() {
                             sources.join(", ")
                         );
                         if disasm {
-                            for line in opcodesifter_core::opcode::disassemble_fragment_for(db_variant, &hit.insns) {
+                            for line in opcodesifter_core::opcode::disassemble_fragment_for(
+                                db_variant, &hit.insns,
+                            ) {
                                 println!("  {line}");
                             }
                         }
@@ -268,27 +315,25 @@ fn main() {
                 }
             }
         }
-        Cmd::Liveness { db, jobs } => {
-            match run_liveness(&db, jobs) {
-                Ok(report) => {
-                    println!(
-                        "computed={} truncated={}",
-                        report.computed, report.truncated
-                    );
-                    for e in &report.file_errors {
-                        eprintln!("error: {e}");
-                    }
-                    if !report.file_errors.is_empty() {
-                        std::process::exit(2);
-                    }
-                }
-                Err(e) => {
+        Cmd::Liveness { db, jobs } => match run_liveness(&db, jobs) {
+            Ok(report) => {
+                println!(
+                    "computed={} truncated={}",
+                    report.computed, report.truncated
+                );
+                for e in &report.file_errors {
                     eprintln!("error: {e}");
-                    std::process::exit(1);
+                }
+                if !report.file_errors.is_empty() {
+                    std::process::exit(2);
                 }
             }
-        }
-        Cmd::Export { db, out } => {
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        },
+        Cmd::Export { db, out, trusted } => {
             let store = match Store::open(&db) {
                 Ok(s) => s,
                 Err(e) => {
@@ -296,7 +341,12 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            match opcodesifter_cli::export_jsonl(&store, &out) {
+            let result = if trusted {
+                export_trusted(&store, &out)
+            } else {
+                export_jsonl(&store, &out)
+            };
+            match result {
                 Ok(summary) => {
                     eprintln!(
                         "export: clusters={} members={} pareto_members={} -> {}",
@@ -309,6 +359,47 @@ fn main() {
                 Err(e) => {
                     eprintln!("error: {e}");
                     std::process::exit(1);
+                }
+            }
+        }
+        Cmd::Promote {
+            db,
+            jobs,
+            freq_min,
+            max_clusters,
+            level,
+        } => {
+            let filter = match level.as_deref() {
+                None | Some("all") => LevelFilter::All,
+                Some("exhaustive") => LevelFilter::Exhaustive,
+                Some("dense") => LevelFilter::Dense,
+                Some(other) => {
+                    eprintln!(
+                        "error: unknown level '{other}' (expected all, exhaustive, or dense)"
+                    );
+                    std::process::exit(2);
+                }
+            };
+            let opts = PromoteOptions {
+                jobs,
+                freq_min,
+                max_clusters,
+                level: filter,
+            };
+            match run_promote(&db, &opts) {
+                Ok(report) => {
+                    println!(
+                        "promote: exhaustive={} dense={} refuted={} already={} level-skipped={}",
+                        report.exhaustive,
+                        report.dense,
+                        report.refuted,
+                        report.skipped_already_verified,
+                        report.skipped_level
+                    );
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(2);
                 }
             }
         }
@@ -351,7 +442,12 @@ fn main() {
                 }
             }
         }
-        Cmd::Optimize { db, target, out, json } => {
+        Cmd::Optimize {
+            db,
+            target,
+            out,
+            json,
+        } => {
             let store = match Store::open(&db) {
                 Ok(s) => s,
                 Err(e) => {

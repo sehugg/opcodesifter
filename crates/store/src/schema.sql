@@ -44,3 +44,11 @@ CREATE TABLE IF NOT EXISTS contexts(
   truncated    INTEGER NOT NULL,
   PRIMARY KEY (fragid, filename, offset)
 ) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS rules(
+  cluster_id     INTEGER PRIMARY KEY,
+  level          TEXT NOT NULL,
+  inputs         TEXT NOT NULL,
+  method         TEXT NOT NULL,
+  counterexample TEXT
+);
