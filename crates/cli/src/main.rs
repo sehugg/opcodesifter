@@ -3,9 +3,11 @@
 //! Exit codes (DESIGN.md §10): 0 ok, 1 usage/query error, 2 scan error.
 
 use clap::{Parser, Subcommand};
-use opcodesifter_cli::query::{parse_spec, run_query};
+use opcodesifter_cli::liveness::run_liveness;
+use opcodesifter_cli::query::{apply_live_out, parse_spec, run_query};
 use opcodesifter_cli::scan::{scan_files, ScanOptions};
 use opcodesifter_core::opcode::disassemble_fragment;
+use opcodesifter_core::fingerprint::Symbol;
 use opcodesifter_store::Store;
 use std::path::PathBuf;
 
@@ -61,8 +63,22 @@ enum Cmd {
         /// Maximum number of hits.
         #[arg(long)]
         limit: Option<usize>,
+        /// Keep only hits live-out at some site (non-truncated)
+        /// for these symbols, e.g. "A,z20" (DESIGN-phase2.md §2).
+        #[arg(long)]
+        live_out: Option<String>,
         /// Spec JSON, e.g. '{"inputs":{"A":"reg"},"outputs":{"A":"A+1"}}'
         spec: String,
+    },
+    /// Liveness post-pass (DESIGN-phase2.md §2.9 L4): fill the
+    /// `contexts` table for all stored occurrences.
+    Liveness {
+        /// SQLite database path.
+        #[arg(long)]
+        db: PathBuf,
+        /// Worker threads (default: rayon default = #CPUs).
+        #[arg(long)]
+        jobs: Option<usize>,
     },
     /// Export clusters for optimizer consumers (JSONL, DESIGN.md §9.2).
     Export {
@@ -167,7 +183,27 @@ fn main() {
                 }
             }
         }
-        Cmd::Query { db, disasm, limit, spec } => {
+        Cmd::Query { db, disasm, limit, live_out: live_out_text, spec } => {
+            let live_out: Option<Vec<Symbol>> = match live_out_text {
+                Some(text) => {
+                    let mut syms = Vec::new();
+                    for name in text.split(',') {
+                        match Symbol::parse(name.trim()) {
+                            Some(s) => syms.push(s),
+                            None => {
+                                eprintln!("error: unknown live-out symbol \"{name}\"");
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                    if syms.is_empty() {
+                        eprintln!("error: --live-out needs at least one symbol");
+                        std::process::exit(1);
+                    }
+                    Some(syms)
+                }
+                None => None,
+            };
             let spec = match parse_spec(&spec) {
                 Ok(s) => s,
                 Err(e) => {
@@ -189,6 +225,16 @@ fn main() {
                 .unwrap_or_default();
             match run_query(&store, &spec, limit) {
                 Ok(hits) => {
+                    let hits = match &live_out {
+                        Some(req) => match apply_live_out(&store, hits, req) {
+                            Ok(h) => h,
+                            Err(e) => {
+                                eprintln!("error: {e}");
+                                std::process::exit(1);
+                            }
+                        },
+                        None => hits,
+                    };
                     if hits.is_empty() {
                         println!("(no hits)");
                     }
@@ -214,6 +260,26 @@ fn main() {
                                 println!("  {line}");
                             }
                         }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cmd::Liveness { db, jobs } => {
+            match run_liveness(&db, jobs) {
+                Ok(report) => {
+                    println!(
+                        "computed={} truncated={}",
+                        report.computed, report.truncated
+                    );
+                    for e in &report.file_errors {
+                        eprintln!("error: {e}");
+                    }
+                    if !report.file_errors.is_empty() {
+                        std::process::exit(2);
                     }
                 }
                 Err(e) => {

@@ -10,7 +10,8 @@
 //! once, and deduplicates canonical `insns` against the
 //! `fragments.insns UNIQUE` index.
 
-use opcodesifter_core::fingerprint::Fingerprint;
+use opcodesifter_core::fingerprint::{Fingerprint, Symbol};
+use opcodesifter_core::liveness::LiveClass;
 use opcodesifter_core::provenance::Provenance;
 use rusqlite::{params, Connection};
 use std::fmt;
@@ -169,7 +170,16 @@ impl Store {
             "PRAGMA journal_mode=MEMORY;
              PRAGMA synchronous=OFF;
              PRAGMA temp_store=MEMORY;
-             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS contexts(
+               fragid INTEGER NOT NULL REFERENCES fragments(id),
+               filename TEXT NOT NULL,
+               offset INTEGER NOT NULL,
+               live_syms TEXT NOT NULL,
+               live_classes TEXT NOT NULL,
+               truncated INTEGER NOT NULL,
+               PRIMARY KEY (fragid, filename, offset)
+             ) WITHOUT ROWID;",
         )?;
         Ok(())
     }
@@ -468,6 +478,119 @@ impl Store {
         }
         Ok(out)
     }
+
+    /// All fragment occurrences for the liveness pass:
+    /// `(fragid, fragment_len, filename, offset)`, ordered by
+    /// filename so the pass can read each corpus file once.
+    pub fn all_sources(&self) -> Result<Vec<(i64, i64, String, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT f.id, f.len, s.filename, s.offset \
+             FROM sources s JOIN fragments f ON f.id = s.fragid \
+             ORDER BY s.filename, s.offset, s.fragid",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Insert (or replace) liveness contexts in one transaction.
+    /// Returns the number of rows written. Idempotent: safe to
+    /// rerun the pass.
+    pub fn insert_contexts(&mut self, records: &[ContextRecord]) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let mut stmt = tx.prepare(
+            "INSERT OR REPLACE INTO contexts (fragid, filename, offset, live_syms, live_classes, truncated) \
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )?;
+        let mut n = 0usize;
+        for rec in records {
+            stmt.execute(params![
+                rec.fragid,
+                rec.filename,
+                rec.offset,
+                encode_syms(&rec.live_syms),
+                encode_classes(&rec.live_classes),
+                rec.truncated as i64,
+            ])?;
+            n += 1;
+        }
+        drop(stmt);
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// Liveness contexts for one fragment (all its sources).
+    /// Empty if the liveness pass has not run on this DB.
+    pub fn contexts_for(&self, fragid: i64) -> Result<Vec<ContextRecord>> {
+        self.contexts_for_fragids(&[fragid])
+    }
+
+    /// Liveness contexts for many fragments, ordered by
+    /// (fragid, filename, offset).
+    pub fn contexts_for_fragids(&self, fragids: &[i64]) -> Result<Vec<ContextRecord>> {
+        if fragids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = fragids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT fragid, filename, offset, live_syms, live_classes, truncated \
+             FROM contexts WHERE fragid IN ({placeholders}) ORDER BY fragid, filename, offset"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(fragids.iter()), |r| {
+            let live_syms_text: String = r.get(3)?;
+            let live_classes_text: String = r.get(4)?;
+            Ok(ContextRecord {
+                fragid: r.get(0)?,
+                filename: r.get(1)?,
+                offset: r.get(2)?,
+                live_syms: decode_syms(&live_syms_text),
+                live_classes: decode_classes(&live_classes_text),
+                truncated: r.get::<_, i64>(5)? != 0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+}
+
+/// One liveness context row: the live-out set of one
+/// occurrence (DESIGN-phase2.md §2).
+pub struct ContextRecord {
+    pub fragid: i64,
+    pub filename: String,
+    pub offset: i64,
+    pub live_syms: Vec<Symbol>,
+    pub live_classes: Vec<LiveClass>,
+    pub truncated: bool,
+}
+
+fn encode_syms(syms: &[Symbol]) -> String {
+    syms.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(",")
+}
+
+fn encode_classes(classes: &[LiveClass]) -> String {
+    classes.iter().map(|c| c.tag()).collect::<Vec<_>>().join(",")
+}
+
+fn decode_syms(text: &str) -> Vec<Symbol> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    text.split(',').filter_map(Symbol::parse).collect()
+}
+
+fn decode_classes(text: &str) -> Vec<LiveClass> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    text.split(',').filter_map(LiveClass::from_tag).collect()
 }
 
 // `query_row(...).optional()` needs this trait in scope.
@@ -600,6 +723,45 @@ mod tests {
         assert!(shared.members.iter().all(|m| m.freq == 1));
         assert_eq!(shared.fingerprint[&Symbol::A], vec![0x42; 16]);
         store.record_cluster_best(shared.cluster_id, shared.members[0].fragid).unwrap();
+    }
+
+    #[test]
+    fn contexts_roundtrip() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (id, _, _) = store.insert_record(&record(vec![0xa9, 0x01], "a.bin", 0)).unwrap();
+        store
+            .insert_contexts(&[ContextRecord {
+                fragid: id,
+                filename: "a.bin".to_string(),
+                offset: 3,
+                live_syms: vec![Symbol::A, Symbol::Zp(0x20)],
+                live_classes: vec![LiveClass::Indexed(0x03)],
+                truncated: true,
+            }])
+            .unwrap();
+        let ctxs = store.contexts_for(id).unwrap();
+        assert_eq!(ctxs.len(), 1);
+        assert_eq!(ctxs[0].offset, 3);
+        assert_eq!(ctxs[0].live_syms, vec![Symbol::A, Symbol::Zp(0x20)]);
+        assert_eq!(ctxs[0].live_classes, vec![LiveClass::Indexed(0x03)]);
+        assert!(ctxs[0].truncated);
+        // all_sources carries the fragment length for the pass.
+        let srcs = store.all_sources().unwrap();
+        assert_eq!(srcs, vec![(id, 2, "a.bin".to_string(), 0)]);
+        // Rerun is idempotent (INSERT OR REPLACE).
+        store
+            .insert_contexts(&[ContextRecord {
+                fragid: id,
+                filename: "a.bin".to_string(),
+                offset: 3,
+                live_syms: vec![],
+                live_classes: vec![],
+                truncated: false,
+            }])
+            .unwrap();
+        let ctxs = store.contexts_for(id).unwrap();
+        assert_eq!(ctxs.len(), 1);
+        assert!(!ctxs[0].truncated);
     }
 
     #[test]

@@ -21,6 +21,13 @@ const INDEXED_MAX: u16 = 0x08FF; // exclusive upper bound in the legacy code (EN
 pub struct CanonResult {
     /// Instruction-boundary offsets (as in the legacy `offsets`).
     pub offsets: Vec<usize>,
+    /// Canonicalization address map: `(original_addr, canon_addr)`
+    /// pairs, in first-appearance order. Zero-page, absolute and
+    /// indexed-base addresses are recorded; zp,X/Y and (aa,x)
+    /// bases canonicalize implicitly to a zero operand. The
+    /// liveness analysis (DESIGN-phase2.md §2) uses this to map
+    /// original addresses back to canonical symbols.
+    pub map: Vec<(u16, u16)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,7 +145,7 @@ pub fn canonicalize_for(variant: CpuVariant, insns: &mut [u8]) -> Result<CanonRe
         }
         i += op.len as usize;
     }
-    Ok(CanonResult { offsets })
+    Ok(CanonResult { offsets, map })
 }
 
 #[cfg(test)]

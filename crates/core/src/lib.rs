@@ -12,6 +12,7 @@
 pub mod canon;
 pub mod executor;
 pub mod fingerprint;
+pub mod liveness;
 pub mod opcode;
 pub mod provenance;
 pub mod validate;
@@ -24,6 +25,7 @@ pub use opcode::{
     opcode, opcode_for, reg_use_def, CpuVariant, MemAccess, MemRef, UseDef,
     BIT_A, BIT_C, BIT_N, BIT_SP, BIT_V, BIT_X, BIT_Y, BIT_Z,
 };
+pub use liveness::{live_out, LiveClass, LiveOut, LIVENESS_WINDOW};
 pub use validate::{discover_boundaries, validate_fragment, validate_fragment_for};
 pub use fingerprint::{
     cluster_id, fingerprints, is_boring, is_too_much, noop_fingerprints, Fingerprint, Outputs,

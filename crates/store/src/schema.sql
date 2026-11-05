@@ -34,3 +34,13 @@ CREATE TABLE IF NOT EXISTS meta(
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS contexts(
+  fragid       INTEGER NOT NULL REFERENCES fragments(id),
+  filename     TEXT NOT NULL,
+  offset       INTEGER NOT NULL,
+  live_syms    TEXT NOT NULL,
+  live_classes TEXT NOT NULL,
+  truncated    INTEGER NOT NULL,
+  PRIMARY KEY (fragid, filename, offset)
+) WITHOUT ROWID;

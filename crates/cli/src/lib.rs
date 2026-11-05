@@ -11,11 +11,13 @@
 //! Export: [`Store::export_clusters`] → Pareto filter → JSONL.
 
 pub mod export;
+pub mod liveness;
 pub mod optimize;
 pub mod query;
 pub mod scan;
 
 pub use export::{export_jsonl, ExportSummary};
+pub use liveness::{run_liveness, LivenessReport};
 pub use optimize::{apply, find_opportunities, Opportunity, OptimizeReport};
 pub use query::{fingerprint_for_spec, parse_spec, run_query, QuerySpec};
 pub use scan::{scan_files, ScanOptions, ScanOutcome};

@@ -125,6 +125,58 @@ pub fn run_query(
     store.query_by_fingerprint(&fp, limit).map_err(|e| e.to_string())
 }
 
+/// Filter fingerprint hits to occurrences where every requested
+/// symbol is live-out (DESIGN-phase2.md §2.6): a hit is kept iff
+/// at least one of its sources has a non-truncated context
+/// covering all `requested` symbols (concrete symbols or a
+/// covering data-dependent class). Each kept hit's `sources`
+/// are narrowed to the covering, non-truncated occurrences.
+///
+/// Errors if the database has no `contexts` rows at all (run
+/// the `liveness` pass first).
+pub fn apply_live_out(
+    store: &Store,
+    hits: Vec<FragmentHit>,
+    requested: &[Symbol],
+) -> Result<Vec<FragmentHit>, String> {
+    let ids: Vec<i64> = hits.iter().map(|h| h.id).collect();
+    let contexts = store.contexts_for_fragids(&ids).map_err(|e| e.to_string())?;
+    if contexts.is_empty() && !hits.is_empty() {
+        return Err(
+            "no liveness contexts in this database — run `opcodesifter liveness --db <db>` first"
+                .to_string(),
+        );
+    }
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut by_frag: BTreeMap<i64, Vec<opcodesifter_store::ContextRecord>> = BTreeMap::new();
+    for ctx in contexts {
+        by_frag.entry(ctx.fragid).or_default().push(ctx);
+    }
+    let mut out = Vec::new();
+    for mut hit in hits {
+        let Some(ctxs) = by_frag.get(&hit.id) else { continue };
+        let live_set: BTreeSet<(String, i64)> = ctxs
+            .iter()
+            .filter(|c| {
+                !c.truncated
+                    && requested.iter().all(|sym| {
+                        c.live_syms.contains(sym)
+                            || c.live_classes.iter().any(|cl| cl.covers(*sym))
+                    })
+            })
+            .map(|c| (c.filename.clone(), c.offset))
+            .collect();
+        if live_set.is_empty() {
+            continue;
+        }
+        hit.sources.retain(|s| live_set.contains(s));
+        if !hit.sources.is_empty() {
+            out.push(hit);
+        }
+    }
+    Ok(out)
+}
+
 // ---------------------------------------------------------------- AST
 
 #[derive(Clone, Debug, PartialEq)]
@@ -824,5 +876,136 @@ mod tests {
         assert!(loop_hit.is_some(), "bounded loop must be stored");
         assert_eq!(loop_hit.unwrap().cycles_min, 41);
         let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn apply_live_out_truncated_and_classes() {
+        use opcodesifter_core::liveness::LiveClass;
+        use opcodesifter_core::provenance::Provenance;
+        use opcodesifter_store::{ContextRecord, FragmentRecord};
+        use std::collections::BTreeMap;
+        let mut store = Store::open_in_memory().unwrap();
+        let vecs = test_vectors();
+        let mut fp: Fingerprint = BTreeMap::new();
+        fp.insert(Symbol::A, vecs.iter().map(|v| v.registers().a).collect());
+        let (id, _, _) = store
+            .insert_record(&FragmentRecord {
+                insns: vec![0xa9, 0x42],
+                cycles_min: 2,
+                cycles_max: 2,
+                n_inputs: 0,
+                fingerprint: fp,
+                provenance: Provenance::new("x.bin", 0),
+            })
+            .unwrap();
+        let hit = FragmentHit {
+            id,
+            insns: vec![0xa9, 0x42],
+            len: 2,
+            cycles_min: 2,
+            cycles_max: 2,
+            n_inputs: 0,
+            n_outputs: 1,
+            cluster_id: 0,
+            sources: vec![("x.bin".to_string(), 0), ("x.bin".to_string(), 5)],
+        };
+        // Two occurrences: one truncated (lower bound — never
+        // sufficient), one with A live.
+        store
+            .insert_contexts(&[
+                ContextRecord {
+                    fragid: id,
+                    filename: "x.bin".to_string(),
+                    offset: 0,
+                    live_syms: vec![Symbol::A],
+                    live_classes: vec![],
+                    truncated: true,
+                },
+                ContextRecord {
+                    fragid: id,
+                    filename: "x.bin".to_string(),
+                    offset: 5,
+                    live_syms: vec![Symbol::Zp(0x21)],
+                    live_classes: vec![],
+                    truncated: false,
+                },
+            ])
+            .unwrap();
+        // A is live only at the truncated occurrence → dropped.
+        let out = apply_live_out(&store, vec![clone_hit(&hit)], &[Symbol::A]).unwrap();
+        assert!(out.is_empty());
+        // z21 is live at the kept occurrence → hit survives with
+        // only that source.
+        let out = apply_live_out(&store, vec![clone_hit(&hit)], &[Symbol::Zp(0x21)]).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].sources, vec![("x.bin".to_string(), 5)]);
+        // A class covers concrete symbols in its range: replace
+        // the covering context with an Indexed class entry.
+        store
+            .insert_contexts(&[ContextRecord {
+                fragid: id,
+                filename: "x.bin".to_string(),
+                offset: 5,
+                live_syms: vec![],
+                live_classes: vec![LiveClass::Indexed(0x03)],
+                truncated: false,
+            }])
+            .unwrap();
+        let out = apply_live_out(
+            &store,
+            vec![clone_hit(&hit)],
+            &[Symbol::IndexedAbs(0x03, 0x7f)],
+        )
+        .unwrap();
+        assert_eq!(out.len(), 1, "class must cover its symbols");
+        let out = apply_live_out(
+            &store,
+            vec![clone_hit(&hit)],
+            &[Symbol::IndexedAbs(0x04, 0x00)],
+        )
+        .unwrap();
+        assert!(out.is_empty(), "other pages must not be covered");
+        // Missing contexts entirely: clear error.
+        let mut store2 = Store::open_in_memory().unwrap();
+        let (id2, _, _) = store2
+            .insert_record(&FragmentRecord {
+                insns: vec![0xea],
+                cycles_min: 2,
+                cycles_max: 2,
+                n_inputs: 0,
+                fingerprint: Fingerprint::new(),
+                provenance: Provenance::new("y.bin", 0),
+            })
+            .unwrap();
+        let bare = FragmentHit {
+            id: id2,
+            insns: vec![0xea],
+            len: 1,
+            cycles_min: 2,
+            cycles_max: 2,
+            n_inputs: 0,
+            n_outputs: 0,
+            cluster_id: 0,
+            sources: vec![("y.bin".to_string(), 0)],
+        };
+        let err = match apply_live_out(&store2, vec![bare], &[Symbol::A]) {
+            Ok(_) => panic!("expected error"),
+            Err(e) => e,
+        };
+        assert!(err.contains("liveness"), "{err}");
+    }
+
+    fn clone_hit(h: &FragmentHit) -> FragmentHit {
+        FragmentHit {
+            id: h.id,
+            insns: h.insns.clone(),
+            len: h.len,
+            cycles_min: h.cycles_min,
+            cycles_max: h.cycles_max,
+            n_inputs: h.n_inputs,
+            n_outputs: h.n_outputs,
+            cluster_id: h.cluster_id,
+            sources: h.sources.clone(),
+        }
     }
 }

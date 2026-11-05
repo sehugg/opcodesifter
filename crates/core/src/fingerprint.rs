@@ -95,6 +95,12 @@ pub struct Outputs {
     /// Symbols read during execution (inputs). Recorded for the
     /// optimizer dataset; not part of the fingerprint key.
     pub inputs: Vec<Symbol>,
+    /// Final-SP class (DESIGN-phase2.md §3.7): `0` = caller frame
+    /// intact (fell off the end), `1` = consumed by `RTS`
+    /// (`SP == seeded`). Not part of the fingerprint key, but
+    /// promotion requires agreement (stack depth is observable
+    /// state after the fragment).
+    pub sp_class: u8,
 }
 
 pub type Fingerprint = BTreeMap<Symbol, Vec<u8>>;
@@ -219,6 +225,7 @@ mod tests {
             values: pairs.iter().copied().collect(),
             cycles: 0,
             inputs: vec![],
+            sp_class: 0,
         }
     }
 

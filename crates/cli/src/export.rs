@@ -82,6 +82,48 @@ fn cluster_inputs(members: &[ClusterMember], variant: CpuVariant) -> BTreeSet<Sy
     inputs
 }
 
+/// Fraction of occurrences (contexts) where each symbol/class
+/// is live, plus the truncated fraction. `None` when the
+/// liveness pass has not run on this database.
+fn liveness_histogram(
+    store: &Store,
+    members: &[ClusterMember],
+) -> Result<Option<serde_json::Value>, String> {
+    use std::collections::BTreeMap;
+    let ids: Vec<i64> = members.iter().map(|m| m.fragid).collect();
+    let contexts = store.contexts_for_fragids(&ids).map_err(|e| e.to_string())?;
+    if contexts.is_empty() {
+        return Ok(None);
+    }
+    let total = contexts.len() as f64;
+    let mut sym_freq: BTreeMap<String, f64> = BTreeMap::new();
+    let mut class_freq: BTreeMap<String, f64> = BTreeMap::new();
+    let mut truncated = 0usize;
+    for ctx in &contexts {
+        for sym in &ctx.live_syms {
+            *sym_freq.entry(sym.as_str()).or_insert(0.0) += 1.0;
+        }
+        for class in &ctx.live_classes {
+            *class_freq.entry(class.tag()).or_insert(0.0) += 1.0;
+        }
+        if ctx.truncated {
+            truncated += 1;
+        }
+    }
+    for v in sym_freq.values_mut() {
+        *v /= total;
+    }
+    for v in class_freq.values_mut() {
+        *v /= total;
+    }
+    Ok(Some(serde_json::json!({
+        "syms": sym_freq,
+        "classes": class_freq,
+        "occurrences": total as i64,
+        "truncated_frac": truncated as f64 / total,
+    })))
+}
+
 pub fn export_jsonl(store: &Store, out_path: &Path) -> Result<ExportSummary, String> {
     let clusters = store.export_clusters().map_err(|e| e.to_string())?;
     let mut file = std::fs::File::create(out_path)
@@ -103,6 +145,7 @@ pub fn export_jsonl(store: &Store, out_path: &Path) -> Result<ExportSummary, Str
             .and_then(|v| CpuVariant::parse(&v))
             .unwrap_or_default();
         let inputs = cluster_inputs(&cluster.members, variant);
+        let liveness = liveness_histogram(store, &cluster.members)?;
 
         let fingerprint = serde_json::Value::Object(
             cluster
@@ -121,6 +164,7 @@ pub fn export_jsonl(store: &Store, out_path: &Path) -> Result<ExportSummary, Str
             "fingerprint": fingerprint,
             "inputs": inputs.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
             "outputs": cluster.fingerprint.keys().map(|s| s.as_str()).collect::<Vec<_>>(),
+            "liveness_freq": liveness,
             "pareto": pareto.iter().map(|m| serde_json::json!({
                 "fragid": m.fragid,
                 "insns": m.insns,
@@ -198,6 +242,70 @@ mod tests {
         assert_eq!(v["pareto"].as_array().unwrap().len(), 1);
         assert_eq!(v["pareto"][0]["freq"], 1);
         assert!(v["fingerprint"].get("A").is_some());
+        // No liveness pass ran: histogram is null.
+        assert!(v["liveness_freq"].is_null());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn export_includes_liveness_histogram() {
+        use opcodesifter_core::liveness::LiveClass;
+        use opcodesifter_store::{ContextRecord, FragmentRecord};
+        let mut store = Store::open_in_memory().unwrap();
+        let vecs = test_vectors();
+        let mut fp: Fingerprint = BTreeMap::new();
+        fp.insert(Symbol::A, vecs.iter().map(|v| v.registers().a).collect());
+        let (id, _, _) = store
+            .insert_record(&FragmentRecord {
+                insns: vec![0xea, 0xea],
+                cycles_min: 0,
+                cycles_max: 0,
+                n_inputs: 0,
+                fingerprint: fp,
+                provenance: Provenance::new("x.bin", 0),
+            })
+            .unwrap();
+        // Two more occurrences of the same fragment (same canonical
+        // bytes ⇒ same fragid, two more provenance rows).
+        store
+            .insert_record(&FragmentRecord {
+                insns: vec![0xea, 0xea],
+                cycles_min: 0,
+                cycles_max: 0,
+                n_inputs: 0,
+                fingerprint: Fingerprint::new(),
+                provenance: Provenance::new("x.bin", 1),
+            })
+            .unwrap();
+        store
+            .insert_contexts(&[
+                ContextRecord {
+                    fragid: id,
+                    filename: "x.bin".to_string(),
+                    offset: 0,
+                    live_syms: vec![Symbol::A],
+                    live_classes: vec![LiveClass::Zp],
+                    truncated: false,
+                },
+                ContextRecord {
+                    fragid: id,
+                    filename: "x.bin".to_string(),
+                    offset: 1,
+                    live_syms: vec![],
+                    live_classes: vec![],
+                    truncated: true,
+                },
+            ])
+            .unwrap();
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("opcodesifter-export-liveness-{}.jsonl", std::process::id()));
+        export_jsonl(&store, &path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let v: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        assert_eq!(v["liveness_freq"]["occurrences"], 2);
+        assert!((v["liveness_freq"]["syms"]["A"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+        assert!((v["liveness_freq"]["classes"]["zp"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+        assert!((v["liveness_freq"]["truncated_frac"].as_f64().unwrap() - 0.5).abs() < 1e-9);
         let _ = std::fs::remove_file(&path);
     }
 }

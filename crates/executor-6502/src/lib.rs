@@ -210,9 +210,13 @@ impl<V: Variant + Send + Sync> Executor for Mos6502Executor<V> {
         // (frame consumed) are both legal; anything else means
         // the fragment left the stack unbalanced.
         let sp = cpu.registers.stack_pointer.0;
-        if sp != frame_sp && sp != initial_sp {
+        let sp_class = if sp == frame_sp {
+            0
+        } else if sp == initial_sp {
+            1
+        } else {
             return Err(SimError::StackMismatch);
-        }
+        };
         if cpu.registers.status.contains(Status::PS_DECIMAL_MODE) {
             return Err(SimError::DecimalMode);
         }
@@ -229,7 +233,7 @@ impl<V: Variant + Send + Sync> Executor for Mos6502Executor<V> {
 
         let mut inputs: Vec<Symbol> = cpu.memory.inputs.iter().copied().collect();
         inputs.sort();
-        Ok(Outputs { values, cycles: cpu.cycles as u32, inputs })
+        Ok(Outputs { values, cycles: cpu.cycles as u32, inputs, sp_class })
     }
 }
 
