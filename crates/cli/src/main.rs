@@ -38,6 +38,10 @@ enum Cmd {
         /// Maximum fragment length in bytes.
         #[arg(long, default_value_t = 32)]
         max_len: usize,
+        /// CPU variant: "nmos" (default) or "65c02". A database is
+        /// bound to one variant; scanning with a different one errors.
+        #[arg(long, default_value = "nmos")]
+        variant: String,
         /// Corpus files to scan.
         files: Vec<PathBuf>,
     },
@@ -116,11 +120,15 @@ fn hex_bytes(text: &str) -> Result<Vec<u8>, String> {
 fn main() {
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Scan { db, create, verbose, jobs, min_len, max_len, files } => {
+        Cmd::Scan { db, create, verbose, jobs, min_len, max_len, variant, files } => {
             if min_len > max_len || min_len == 0 {
                 eprintln!("error: require 1 <= --min-len <= --max-len");
                 std::process::exit(2);
             }
+            let Some(variant) = opcodesifter_core::opcode::CpuVariant::parse(&variant) else {
+                eprintln!("error: unknown variant '{variant}' (expected nmos or 65c02)");
+                std::process::exit(2);
+            };
             let opts = ScanOptions {
                 db,
                 create,
@@ -129,6 +137,7 @@ fn main() {
                 jobs: jobs.unwrap_or(0),
                 min_len,
                 max_len,
+                variant,
             };
             match scan_files(&opts) {
                 Ok(outcome) => {
@@ -167,6 +176,11 @@ fn main() {
                     std::process::exit(1);
                 }
             };
+            let db_variant = store
+                .db_variant()
+                .ok()
+                .and_then(|v| opcodesifter_core::opcode::CpuVariant::parse(&v))
+                .unwrap_or_default();
             match run_query(&store, &spec, limit) {
                 Ok(hits) => {
                     if hits.is_empty() {
@@ -190,7 +204,7 @@ fn main() {
                             sources.join(", ")
                         );
                         if disasm {
-                            for line in disassemble_fragment(&hit.insns) {
+                            for line in opcodesifter_core::opcode::disassemble_fragment_for(db_variant, &hit.insns) {
                                 println!("  {line}");
                             }
                         }

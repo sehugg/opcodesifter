@@ -154,9 +154,53 @@ impl Store {
         conn.execute_batch(
             "PRAGMA journal_mode=MEMORY;
              PRAGMA synchronous=OFF;
-             PRAGMA temp_store=MEMORY;",
+             PRAGMA temp_store=MEMORY;
+             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;
         Ok(())
+    }
+
+    /// Read a `meta` key (`None` if absent). Tolerant of
+    /// pre-meta databases: a missing table counts as absent.
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        let exists: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='meta'",
+            [],
+            |r| r.get(0),
+        )?;
+        if exists == 0 {
+            return Ok(None);
+        }
+        let mut stmt = self.conn.prepare("SELECT value FROM meta WHERE key = ?1")?;
+        let mut rows = stmt.query([key])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(row.get::<_, String>(0)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Write a `meta` key (upsert). Raises `MissingSchema` if the
+    /// database predates the `meta` table and cannot be upgraded
+    /// in place (callers should `open`/`create` first, which
+    /// creates the table in `finish_setup`).
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        let exists: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='meta'",
+            [],
+            |r| r.get(0),
+        )?;
+        if exists == 0 {
+            return Err(StoreError::MissingSchema);
+        }
+        self.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)", [key, value])?;
+        Ok(())
+    }
+
+    /// The CPU variant this database was scanned with, as stored
+    /// in `meta` (`"nmos"` / `"65c02"`). Databases created before
+    /// variants existed have no key and count as `nmos`.
+    pub fn db_variant(&self) -> Result<String> {
+        Ok(self.get_meta("variant")?.unwrap_or_else(|| "nmos".to_string()))
     }
 
     /// Insert one record (in its own implicit transaction).
@@ -441,6 +485,17 @@ mod tests {
         assert!(SCHEMA.contains("sources"));
         assert!(SCHEMA.contains("filename"));
         assert!(SCHEMA.contains("offset"));
+    }
+
+    #[test]
+    fn meta_roundtrip_and_default_variant() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(store.db_variant().unwrap(), "nmos");
+        assert_eq!(store.get_meta("absent").unwrap(), None);
+        store.set_meta("variant", "65c02").unwrap();
+        assert_eq!(store.db_variant().unwrap(), "65c02");
+        store.set_meta("variant", "nmos").unwrap();
+        assert_eq!(store.db_variant().unwrap(), "nmos");
     }
 
     #[test]

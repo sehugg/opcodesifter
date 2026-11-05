@@ -26,8 +26,9 @@
 //! opposed to the saving for the occurrences in this one target.
 
 use crate::export::{best_member, pareto_members};
-use opcodesifter_core::canon::canonicalize;
-use opcodesifter_core::validate::validate_fragment;
+use opcodesifter_core::canon::canonicalize_for;
+use opcodesifter_core::opcode::CpuVariant;
+use opcodesifter_core::validate::validate_fragment_for;
 use opcodesifter_store::Store;
 use std::collections::{BTreeSet, HashMap};
 
@@ -112,7 +113,14 @@ fn build_rewrites(store: &Store) -> Result<(HashMap<Vec<u8>, Rewrite>, Vec<usize
 }
 
 /// Find rewrite opportunities in `target` (canonical-space match).
+/// Target windows are validated/canonicalized with the database's
+/// CPU variant, matching how the fragments were scanned.
 pub fn find_opportunities(store: &Store, target: &[u8]) -> Result<OptimizeReport, String> {
+    let variant = store
+        .db_variant()
+        .ok()
+        .and_then(|v| CpuVariant::parse(&v))
+        .unwrap_or_default();
     let (map, lengths) = build_rewrites(store)?;
     let mut opportunities = Vec::new();
     let mut i = 0usize;
@@ -123,11 +131,11 @@ pub fn find_opportunities(store: &Store, target: &[u8]) -> Result<OptimizeReport
                 continue;
             }
             let window = &target[i..i + len];
-            if validate_fragment(window).is_err() {
+            if validate_fragment_for(variant, window).is_err() {
                 continue;
             }
             let mut canon = window.to_vec();
-            if canonicalize(&mut canon).is_err() {
+            if canonicalize_for(variant, &mut canon).is_err() {
                 continue;
             }
             if let Some(rw) = map.get(&canon) {
@@ -319,6 +327,7 @@ mod tests {
             jobs: 1,
             min_len: 2,
             max_len: 32,
+            variant: opcodesifter_core::opcode::CpuVariant::Nmos,
         })
         .unwrap();
         assert!(outcome.file_errors.is_empty());

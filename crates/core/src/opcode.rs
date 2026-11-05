@@ -29,6 +29,39 @@ pub enum AddrMode {
     IndirectX,
     IndirectY,
     Branch,
+    /// 65C02 `(zp)` — pointer in zero page, operand is the zp address.
+    ZeroPageIndirect,
+    /// 65C02 `RMB/SMB zp,bit` — 2 bytes; bit is in the opcode
+    /// (bits 4–6), operand is the zp address.
+    ZeroPageBit,
+    /// 65C02 `BBR/BBS zp,bit,rel` — 3 bytes; bit is in the opcode
+    /// (bits 4–6), operands are zp address then relative offset.
+    ZeroPageBitBranch,
+}
+
+/// CPU variant: selects the opcode table and the executor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CpuVariant {
+    #[default]
+    Nmos,
+    Cmos65,
+}
+
+impl CpuVariant {
+    pub fn name(self) -> &'static str {
+        match self {
+            CpuVariant::Nmos => "nmos",
+            CpuVariant::Cmos65 => "65c02",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<CpuVariant> {
+        match text {
+            "nmos" => Some(CpuVariant::Nmos),
+            "65c02" | "cmos65" | "65C02" => Some(CpuVariant::Cmos65),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -306,17 +339,85 @@ impl Op {
     }
 }
 
+/// 65C02 overrides: opcodes whose mnemonic/mode/cycles differ from
+/// the NMOS table. Everything not listed decodes exactly as NMOS.
+/// Deliberately conservative choices:
+/// - undocumented opcodes that WDC/Rockwell treat as NOPs stay
+///   illegal (we only accept official 65C02 instructions);
+/// - `STP`/`WAI` (halt the CPU) and `JMP (abs,X)` are present for
+///   disassembly but not fragment-legal.
+const CMOS_OVERRIDES: &[(u8, Op)] = &[
+    (0x1a, Op { mnemonic: "INC", mode: AddrMode::Implied, len: 1, cycles: 2, extra_cycles: 0, legal: true }), // INC A
+    (0x3a, Op { mnemonic: "DEC", mode: AddrMode::Implied, len: 1, cycles: 2, extra_cycles: 0, legal: true }), // DEC A
+    (0x80, Op { mnemonic: "BRA", mode: AddrMode::Branch, len: 2, cycles: 2, extra_cycles: 2, legal: true }),
+    (0xb2, Op { mnemonic: "LDA", mode: AddrMode::ZeroPageIndirect, len: 2, cycles: 5, extra_cycles: 0, legal: true }),
+    (0x92, Op { mnemonic: "STA", mode: AddrMode::ZeroPageIndirect, len: 2, cycles: 5, extra_cycles: 0, legal: true }),
+    (0xd2, Op { mnemonic: "CMP", mode: AddrMode::ZeroPageIndirect, len: 2, cycles: 5, extra_cycles: 0, legal: true }),
+    (0x12, Op { mnemonic: "ORA", mode: AddrMode::ZeroPageIndirect, len: 2, cycles: 5, extra_cycles: 0, legal: true }),
+    (0x32, Op { mnemonic: "AND", mode: AddrMode::ZeroPageIndirect, len: 2, cycles: 5, extra_cycles: 0, legal: true }),
+    (0x52, Op { mnemonic: "EOR", mode: AddrMode::ZeroPageIndirect, len: 2, cycles: 5, extra_cycles: 0, legal: true }),
+    (0x72, Op { mnemonic: "ADC", mode: AddrMode::ZeroPageIndirect, len: 2, cycles: 5, extra_cycles: 0, legal: true }),
+    (0xf2, Op { mnemonic: "SBC", mode: AddrMode::ZeroPageIndirect, len: 2, cycles: 5, extra_cycles: 0, legal: true }),
+    (0x64, Op { mnemonic: "STZ", mode: AddrMode::ZeroPage, len: 2, cycles: 3, extra_cycles: 0, legal: true }),
+    (0x74, Op { mnemonic: "STZ", mode: AddrMode::ZeroPageX, len: 2, cycles: 4, extra_cycles: 0, legal: true }),
+    (0x9c, Op { mnemonic: "STZ", mode: AddrMode::Absolute, len: 3, cycles: 4, extra_cycles: 0, legal: true }),
+    (0x89, Op { mnemonic: "BIT", mode: AddrMode::Immediate, len: 2, cycles: 2, extra_cycles: 0, legal: true }),
+    (0x34, Op { mnemonic: "BIT", mode: AddrMode::ZeroPageX, len: 2, cycles: 4, extra_cycles: 0, legal: true }),
+    (0x3c, Op { mnemonic: "BIT", mode: AddrMode::AbsoluteX, len: 3, cycles: 4, extra_cycles: 1, legal: true }),
+    (0xda, Op { mnemonic: "PHX", mode: AddrMode::Implied, len: 1, cycles: 3, extra_cycles: 0, legal: true }),
+    (0xfa, Op { mnemonic: "PLX", mode: AddrMode::Implied, len: 1, cycles: 4, extra_cycles: 0, legal: true }),
+    (0x5a, Op { mnemonic: "PHY", mode: AddrMode::Implied, len: 1, cycles: 3, extra_cycles: 0, legal: true }),
+    (0x7a, Op { mnemonic: "PLY", mode: AddrMode::Implied, len: 1, cycles: 4, extra_cycles: 0, legal: true }),
+    (0xdb, Op { mnemonic: "STP", mode: AddrMode::Implied, len: 1, cycles: 3, extra_cycles: 0, legal: false }),
+    (0xcb, Op { mnemonic: "WAI", mode: AddrMode::Implied, len: 1, cycles: 3, extra_cycles: 0, legal: false }),
+    (0x7c, Op { mnemonic: "JMP", mode: AddrMode::AbsoluteX, len: 3, cycles: 6, extra_cycles: 0, legal: false }), // JMP (abs,X)
+];
+
+/// 65C02 bit instructions: bit number lives in opcode bits 4–6
+/// (recovered from the opcode byte at disassembly time).
+fn bit_op(mnemonic: &'static str, mode: AddrMode, len: u8) -> Op {
+    // WDC: RMB/SMB 5 cycles; BBR/BBS 5 (+1 if branch taken).
+    Op { mnemonic, mode, len, cycles: 5, extra_cycles: 0, legal: true }
+}
+
 pub fn opcode(op: u8) -> Op {
     OPS[op as usize]
+}
+
+/// Opcode decode for a CPU variant. The 65C02 table is the NMOS
+/// table plus [`CMOS_OVERRIDES`] and the bit instructions.
+pub fn opcode_for(variant: CpuVariant, op: u8) -> Op {
+    match variant {
+        CpuVariant::Nmos => OPS[op as usize],
+        CpuVariant::Cmos65 => {
+            for (byte, override_op) in CMOS_OVERRIDES {
+                if *byte == op {
+                    return *override_op;
+                }
+            }
+            // BBR/BBS (branch) and RMB/SMB, bit in opcode bits 4–6.
+            match op & 0x0f {
+                0x0f => return bit_op(if op & 0x80 != 0 { "BBS" } else { "BBR" }, AddrMode::ZeroPageBitBranch, 3),
+                0x07 => return bit_op(if op & 0x80 != 0 { "SMB" } else { "RMB" }, AddrMode::ZeroPageBit, 2),
+                _ => {}
+            }
+            OPS[op as usize]
+        }
+    }
 }
 
 /// Minimal one-line disassembly, e.g. `LDA $20`. Branch targets are
 /// shown as absolute addresses relative to `pc` (fragment-relative).
 pub fn disassemble(pc: usize, bytes: &[u8]) -> Option<String> {
+    disassemble_for(CpuVariant::Nmos, pc, bytes)
+}
+
+/// Variant-aware disassembly (the 65C02 table for `CpuVariant::Cmos65`).
+pub fn disassemble_for(variant: CpuVariant, pc: usize, bytes: &[u8]) -> Option<String> {
     if bytes.is_empty() {
         return None;
     }
-    let op = opcode(bytes[0]);
+    let op = opcode_for(variant, bytes[0]);
     if !op.legal {
         return Some(format!("{:<4} ${:02x} ??illegal", op.mnemonic, bytes[0]));
     }
@@ -338,6 +439,12 @@ pub fn disassemble(pc: usize, bytes: &[u8]) -> Option<String> {
             let target = (pc as i32) + 2 + (b1 as i8 as i32);
             format!(" ${target:04x}")
         }
+        AddrMode::ZeroPageIndirect => format!(" (${b1:02x})"),
+        AddrMode::ZeroPageBit => format!(" ${b1:02x},{}", (bytes[0] >> 4) & 7),
+        AddrMode::ZeroPageBitBranch => {
+            let target = (pc as i32) + 3 + (b2 as i8 as i32);
+            format!(" ${b1:02x},{},${target:04x}", (bytes[0] >> 4) & 7)
+        }
     };
     Some(format!("{}{}", op.mnemonic, operand))
 }
@@ -350,12 +457,17 @@ pub fn disassemble(pc: usize, bytes: &[u8]) -> Option<String> {
 /// operand rather than panicking — fragments in the DB are valid,
 /// but `disasm <hex>` accepts arbitrary user input.
 pub fn disassemble_fragment(bytes: &[u8]) -> Vec<String> {
+    disassemble_fragment_for(CpuVariant::Nmos, bytes)
+}
+
+/// Variant-aware fragment disassembly.
+pub fn disassemble_fragment_for(variant: CpuVariant, bytes: &[u8]) -> Vec<String> {
     let mut out = Vec::new();
     let mut pc = 0usize;
     while pc < bytes.len() {
-        let op = opcode(bytes[pc]);
+        let op = opcode_for(variant, bytes[pc]);
         let len = (op.len as usize).max(1);
-        let line = disassemble(pc, &bytes[pc..]).unwrap_or_else(|| "??".to_string());
+        let line = disassemble_for(variant, pc, &bytes[pc..]).unwrap_or_else(|| "??".to_string());
         out.push(format!("{pc:04x}: {line}"));
         pc += len;
     }
@@ -388,6 +500,50 @@ mod tests {
         assert!(opcode(0x9a).legal);
         // Illegal opcode
         assert!(!opcode(0x02).legal);
+    }
+
+    #[test]
+    fn cmos65_overrides() {
+        use CpuVariant::Cmos65;
+        // New instructions are legal only on 65C02.
+        for byte in [0x1a, 0x3a, 0x80, 0xb2, 0x92, 0x64, 0xda, 0xfa, 0x5a, 0x7a, 0x89] {
+            assert!(opcode_for(Cmos65, byte).legal, "{byte:#04x} should be 65C02-legal");
+            assert!(!opcode(byte).legal, "{byte:#04x} should stay NMOS-illegal");
+        }
+        assert_eq!(opcode_for(Cmos65, 0x1a).mnemonic, "INC");
+        assert_eq!(opcode_for(Cmos65, 0x80).mnemonic, "BRA");
+        assert_eq!(opcode_for(Cmos65, 0xb2).mode, AddrMode::ZeroPageIndirect);
+        assert_eq!(opcode_for(Cmos65, 0x89).mnemonic, "BIT");
+        // Bit instructions decode by low nibble; bit in opcode bits 4-6.
+        assert_eq!(opcode_for(Cmos65, 0x0f).mnemonic, "BBR");
+        assert_eq!(opcode_for(Cmos65, 0xff).mnemonic, "BBS");
+        assert_eq!(opcode_for(Cmos65, 0x07).mnemonic, "RMB");
+        assert_eq!(opcode_for(Cmos65, 0xf7).mnemonic, "SMB");
+        assert_eq!(opcode_for(Cmos65, 0x0f).len, 3);
+        assert_eq!(opcode_for(Cmos65, 0x07).len, 2);
+        // Shared opcodes are unchanged.
+        assert_eq!(opcode_for(Cmos65, 0xa9), opcode(0xa9));
+        assert_eq!(opcode_for(CpuVariant::Nmos, 0x1a), opcode(0x1a));
+        // STP/WAI/JMP(abs,X) are known but not fragment-legal.
+        assert!(!opcode_for(Cmos65, 0xdb).legal);
+        assert!(!opcode_for(Cmos65, 0xcb).legal);
+        assert!(!opcode_for(Cmos65, 0x7c).legal);
+        // Variant names round-trip.
+        assert_eq!(CpuVariant::parse("65c02"), Some(Cmos65));
+        assert_eq!(CpuVariant::parse("nmos"), Some(CpuVariant::Nmos));
+        assert_eq!(CpuVariant::parse("z80"), None);
+        assert_eq!(Cmos65.name(), "65c02");
+    }
+
+    #[test]
+    fn disassemble_cmos65() {
+        use CpuVariant::Cmos65;
+        assert_eq!(disassemble_for(Cmos65, 0, &[0x1a]).unwrap(), "INC");
+        assert_eq!(disassemble_for(Cmos65, 0, &[0xb2, 0x20]).unwrap(), "LDA ($20)");
+        assert_eq!(disassemble_for(Cmos65, 0, &[0x07, 0x20]).unwrap(), "RMB $20,0");
+        assert_eq!(disassemble_for(Cmos65, 0, &[0x2f, 0x20, 0x02]).unwrap(), "BBR $20,2,$0005");
+        let lines = disassemble_fragment_for(Cmos65, &[0xda, 0xa9, 0x42, 0xfa]);
+        assert_eq!(lines, vec!["0000: PHX", "0001: LDA #$42", "0003: PLX"]);
     }
 
     #[test]

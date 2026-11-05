@@ -29,3 +29,8 @@ CREATE TABLE IF NOT EXISTS clusters(
   cluster_id INTEGER PRIMARY KEY,
   best_fragid INTEGER REFERENCES fragments(id)
 );
+
+CREATE TABLE IF NOT EXISTS meta(
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);

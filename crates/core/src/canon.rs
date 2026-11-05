@@ -9,7 +9,7 @@
 //! - `(AAAA)` indirect JMP is left alone (its target is control
 //!   flow, and such fragments fail at execution anyway).
 
-use crate::opcode::{opcode, AddrMode};
+use crate::opcode::{opcode_for, AddrMode, CpuVariant};
 
 pub const ZP_START: u8 = 0x20;
 const ABS_START: u16 = 0x0200;
@@ -31,13 +31,21 @@ pub enum CanonError {
     SecondIndirectBase,
 }
 
-/// Canonicalize `insns` in place. Assumes the fragment has already
-/// passed [`crate::validate::validate_fragment`]; overruns are
-/// treated as `ZeroPageOverflow`-style failures only insofar as the
-/// caller should not call this on invalid input — we return
+/// Canonicalize `insns` in place (NMOS table). Assumes the
+/// fragment has already passed
+/// [`crate::validate::validate_fragment`]; overruns are treated as
+/// `ZeroPageOverflow`-style failures only insofar as the caller
+/// should not call this on invalid input — we return
 /// `SecondIndirectBase` never, but guard against panics by checking
 /// bounds and returning an overflow error.
 pub fn canonicalize(insns: &mut [u8]) -> Result<CanonResult, CanonError> {
+    canonicalize_for(CpuVariant::Nmos, insns)
+}
+
+/// Canonicalize `insns` in place for a CPU variant. Assumes the
+/// fragment has already passed
+/// [`crate::validate::validate_fragment_for`].
+pub fn canonicalize_for(variant: CpuVariant, insns: &mut [u8]) -> Result<CanonResult, CanonError> {
     let mut zp_next: u16 = ZP_START as u16;
     let mut abs_next: u16 = ABS_START;
     let mut indexed_next: u16 = INDEXED_START;
@@ -53,13 +61,14 @@ pub fn canonicalize(insns: &mut [u8]) -> Result<CanonResult, CanonError> {
     let mut i = 0usize;
     while i < insns.len() {
         offsets.push(i);
-        let op = opcode(insns[i]);
+        let op = opcode_for(variant, insns[i]);
         // Defensive: validator guarantees these, but never panic.
         if i + (op.len as usize) > insns.len() {
             return Err(CanonError::ZeroPageOverflow);
         }
         match op.mode {
-            AddrMode::ZeroPage | AddrMode::IndirectY => {
+            AddrMode::ZeroPage | AddrMode::IndirectY | AddrMode::ZeroPageIndirect
+            | AddrMode::ZeroPageBit | AddrMode::ZeroPageBitBranch => {
                 let orig = insns[i + 1];
                 let canon = if let Some(c) = map_get(&map, orig as u16) {
                     c
@@ -140,6 +149,19 @@ mod tests {
         let mut v = src.to_vec();
         canonicalize(&mut v)?;
         Ok(v)
+    }
+
+    #[test]
+    fn cmos65_zp_indirect_and_bit_ops_remap() {
+        use crate::opcode::CpuVariant;
+        let mut v = vec![0xb2, 0x99, 0x07, 0x42, 0x2f, 0x55, 0x01];
+        // LDA ($99); RMB $42,0; BBR $55,2,+1
+        canonicalize_for(CpuVariant::Cmos65, &mut v).unwrap();
+        assert_eq!(v, vec![0xb2, 0x20, 0x07, 0x21, 0x2f, 0x22, 0x01]);
+        // BRA offset is untouched (branch-relative, like Branch)
+        let mut v = vec![0x80, 0x02];
+        canonicalize_for(CpuVariant::Cmos65, &mut v).unwrap();
+        assert_eq!(v, vec![0x80, 0x02]);
     }
 
     // --- Ported from test/test.ts `canonizer` cases ---

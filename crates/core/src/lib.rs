@@ -17,10 +17,14 @@ pub mod provenance;
 pub mod validate;
 pub mod vector;
 
+pub use canon::{canonicalize, canonicalize_for};
 pub use executor::{Executor, SimError, MAX_CYCLES, MAX_STEPS};
+pub use opcode::{disassemble, disassemble_for, disassemble_fragment, disassemble_fragment_for, opcode, opcode_for, CpuVariant};
+pub use validate::{validate_fragment, validate_fragment_for};
 pub use fingerprint::{
     cluster_id, fingerprints, is_boring, is_too_much, noop_fingerprints, Fingerprint, Outputs,
     Symbol,
 };
 pub use provenance::{LocatedFragment, Provenance};
+pub use validate::ValidateError;
 pub use vector::{test_vectors, TestVector};

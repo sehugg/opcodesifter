@@ -632,7 +632,33 @@ M4 implementation notes:
 decode-first fragment discovery (basic blocks instead of every offset);
 liveness-aware contexts (which symbols are live-out at a site);
 structured + adversarial vector sets; SMT/exhaustive promotion of
-clusters to trusted rules; 65C02 variant as a second `Executor` impl.
+clusters to trusted rules.
+
+Phase 2, item: **65C02 variant as a second `Executor` impl** ✅
+(implemented) — `scan --variant nmos|65c02` (default `nmos`) selects
+both the decode table and the executor; `--disasm` in `query` and
+`optimize`'s window matching follow the database's variant.
+- Core: `CpuVariant` + `opcode_for()` — the 65C02 table is the NMOS
+  table plus an explicit override list (`INC A`, `BRA`, `(zp)`
+  indirect, `STZ`, `BIT` imm/zpx/absx, `PHX/PLX/PHY/PLY`, and
+  `BBR/BBS/RMB/SMB` decoded by low nibble with the bit in opcode
+  bits 4–6) and three new addressing modes
+  (`ZeroPageIndirect`, `ZeroPageBit`, `ZeroPageBitBranch`).
+  Conservative: undocumented opcodes WDC/Rockwell treat as NOPs
+  stay illegal; `STP`/`WAI` and `JMP (abs,X)` decode but are not
+  fragment-legal.
+- Executor: `Mos6502Executor<V: Variant>` generic adapter over
+  mos6502; the 65C02 executor uses `W65C02S` (`Mos65C02<true,true>`,
+  WDC+Rockwell) — the crate's `Cmos6502` alias is WDC-only and
+  silently decodes bit instructions as NMOS `SLO`.
+- Store: `meta` table records the database's variant
+  (`Store::db_variant` / `get_meta` / `set_meta`); `scan` refuses
+  to mix variants in one DB (exit 2). Pre-meta databases count as
+  `nmos` and are stamped on first scan. Fingerprints themselves
+  are executor-derived, so no per-fragment variant column is needed
+  in v1.
+- `testdata/c02.bin` (`INC A; STA $20 | PHX; INC A; PLX`) is the
+  golden fixture: it stores under `65c02` and rejects under `nmos`.
 
 Phase 2, item: **`RTS`-terminated routines and bounded loops** ✅
 (implemented) — executor simulates a caller frame: SP is seeded

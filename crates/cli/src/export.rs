@@ -21,8 +21,9 @@
 
 use opcodesifter_core::executor::Executor;
 use opcodesifter_core::fingerprint::Symbol;
+use opcodesifter_core::opcode::CpuVariant;
 use opcodesifter_core::vector::test_vectors;
-use opcodesifter_executor_6502::new_executor;
+use opcodesifter_executor_6502::AnyExecutor;
 use opcodesifter_store::{ClusterMember, Store};
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -59,10 +60,11 @@ pub fn best_member<'a>(pareto: &[&'a ClusterMember]) -> Option<&'a ClusterMember
         .copied()
 }
 
-/// Union of input symbols across all members (re-executed).
-fn cluster_inputs(members: &[ClusterMember]) -> BTreeSet<Symbol> {
+/// Union of input symbols across all members (re-executed with
+/// the database's CPU variant).
+fn cluster_inputs(members: &[ClusterMember], variant: CpuVariant) -> BTreeSet<Symbol> {
     let vecs = test_vectors();
-    let mut exec = new_executor();
+    let mut exec = AnyExecutor::for_variant(variant);
     let mut inputs = BTreeSet::new();
     for m in members {
         for vec in &vecs {
@@ -95,7 +97,12 @@ pub fn export_jsonl(store: &Store, out_path: &Path) -> Result<ExportSummary, Str
                 .record_cluster_best(cluster.cluster_id, best.fragid)
                 .map_err(|e| e.to_string())?;
         }
-        let inputs = cluster_inputs(&cluster.members);
+        let variant = store
+            .db_variant()
+            .ok()
+            .and_then(|v| CpuVariant::parse(&v))
+            .unwrap_or_default();
+        let inputs = cluster_inputs(&cluster.members, variant);
 
         let fingerprint = serde_json::Value::Object(
             cluster

@@ -25,10 +25,12 @@
 //!   discoverable instead of dying as `PcEscape`.
 
 use mos6502::cpu::CPU;
-use mos6502::instruction::Nmos6502;
+use mos6502::instruction::{Nmos6502, W65C02S};
 use mos6502::memory::Bus;
 use mos6502::registers::{Registers, StackPointer, Status};
+use mos6502::Variant;
 use opcodesifter_core::executor::{Executor, SimError, MAX_CYCLES, MAX_STEPS};
+use opcodesifter_core::opcode::CpuVariant;
 use opcodesifter_core::fingerprint::{Outputs, Symbol};
 use opcodesifter_core::vector::TestVector;
 use std::collections::{HashMap, HashSet};
@@ -95,7 +97,8 @@ impl Bus for RunState {
 
 pub type SifterCpu = CPU<RunState, Nmos6502>;
 
-/// Newtype wrapper around the crate's `CPU`.
+/// Newtype wrapper around the crate's `CPU`, generic over the
+/// mos6502 variant so NMOS and 65C02 share one adapter.
 ///
 /// Required for two reasons:
 /// 1. Orphan rule: `Executor` (defined in `core`) cannot be
@@ -103,15 +106,48 @@ pub type SifterCpu = CPU<RunState, Nmos6502>;
 ///    neither trait nor type is local. A local newtype fixes this.
 /// 2. Name collision: `CPU` already has an inherent `run()` method,
 ///    which would shadow the trait method at every call site.
-pub struct Mos6502Executor {
-    pub cpu: SifterCpu,
+pub struct Mos6502Executor<V: Variant> {
+    pub cpu: CPU<RunState, V>,
 }
 
-pub fn new_executor() -> Mos6502Executor {
+pub fn new_executor() -> Mos6502Executor<Nmos6502> {
     Mos6502Executor { cpu: CPU::new(RunState::new(), Nmos6502) }
 }
 
-impl Executor for Mos6502Executor {
+/// 65C02 executor: the modern W65C02S flavor (`Mos65C02<true, true>`,
+/// WDC + Rockwell), which includes the BBR/BBS/RMB/SMB bit
+/// instructions. (The crate's `Cmos6502` alias is WDC-only and
+/// decodes those opcodes as NMOS `SLO` — a trap we avoid here.)
+pub fn new_executor_65c02() -> Mos6502Executor<W65C02S> {
+    Mos6502Executor { cpu: CPU::new(RunState::new(), W65C02S) }
+}
+
+/// Executor for either CPU variant, for call sites that pick the
+/// variant at runtime (scan workers, export/optimize re-execution).
+pub enum AnyExecutor {
+    Nmos(Mos6502Executor<Nmos6502>),
+    Cmos65(Mos6502Executor<W65C02S>),
+}
+
+impl AnyExecutor {
+    pub fn for_variant(variant: CpuVariant) -> AnyExecutor {
+        match variant {
+            CpuVariant::Nmos => AnyExecutor::Nmos(new_executor()),
+            CpuVariant::Cmos65 => AnyExecutor::Cmos65(new_executor_65c02()),
+        }
+    }
+}
+
+impl Executor for AnyExecutor {
+    fn run(&mut self, frag: &[u8], vec: &TestVector) -> Result<Outputs, SimError> {
+        match self {
+            AnyExecutor::Nmos(exec) => exec.run(frag, vec),
+            AnyExecutor::Cmos65(exec) => exec.run(frag, vec),
+        }
+    }
+}
+
+impl<V: Variant + Send + Sync> Executor for Mos6502Executor<V> {
     fn run(&mut self, frag: &[u8], vec: &TestVector) -> Result<Outputs, SimError> {
         let cpu = &mut self.cpu;
         let regs = vec.registers();
@@ -331,6 +367,60 @@ mod tests {
         let mut cpu = new_executor();
         let r = cpu.run(&[0x48, 0x60], &vecs[0]);
         assert!(r.is_err(), "PHA;RTS must not return cleanly: {r:?}");
+    }
+
+    #[test]
+    fn cmos65_inc_a_and_stz() {
+        // INC A; STA $20 — 65C02-only INC A (2) + STA (3) = 5 cycles.
+        let vecs = test_vectors();
+        let mut cpu = new_executor_65c02();
+        for v in &vecs {
+            let r = cpu.run(&[0x1a, 0x85, 0x20], v).unwrap();
+            assert_eq!(r.values[&Symbol::A], v.registers().a.wrapping_add(1));
+            assert_eq!(r.values[&Symbol::Zp(0x20)], v.registers().a.wrapping_add(1));
+            assert_eq!(r.cycles, 5);
+        }
+        // STZ $20 stores zero (3 cycles).
+        let r = cpu.run(&[0x64, 0x20], &vecs[0]).unwrap();
+        assert_eq!(r.values[&Symbol::Zp(0x20)], 0);
+        assert_eq!(r.cycles, 3);
+    }
+
+    #[test]
+    fn cmos65_phx_plx_balanced() {
+        // PHX; PLX; RTS — 65C02 extended stack registers, balanced.
+        let vecs = test_vectors();
+        let mut cpu = new_executor_65c02();
+        let r = cpu.run(&[0xda, 0xfa, 0x60], &vecs[0]).unwrap();
+        assert_eq!(r.values[&Symbol::X], vecs[0].registers().x);
+        assert_eq!(r.cycles, 3 + 4 + 6);
+    }
+
+    #[test]
+    fn cmos65_bra_and_rmb() {
+        let vecs = test_vectors();
+        let mut cpu = new_executor_65c02();
+        // BRA +0 (to end)
+        assert!(cpu.run(&[0x80, 0x00], &vecs[0]).is_ok());
+        // RMB $20,0 clears bit 0 of $20; needs a known $20: seed via INC
+        let r = cpu.run(&[0xe6, 0x20, 0x07, 0x20], &vecs[0]).unwrap();
+        let expected = vecs[0].mem_at(0x20).wrapping_add(1) & !1;
+        assert_eq!(r.values[&Symbol::Zp(0x20)], expected);
+    }
+
+    #[test]
+    fn nmos_rejects_cmos65_opcodes() {
+        // INC A is illegal on NMOS: the mos6502 NMOS decoder must
+        // not execute it as INC A (it decodes as an undocumented
+        // NOP there, which would fall through... so just assert
+        // the NMOS executor does not produce A+1).
+        let vecs = test_vectors();
+        let mut cpu = new_executor();
+        let r = cpu.run(&[0x1a], &vecs[0]);
+        match r {
+            Ok(out) => assert_ne!(out.values[&Symbol::A], vecs[0].registers().a.wrapping_add(1)),
+            Err(_) => {}
+        }
     }
 
     #[test]

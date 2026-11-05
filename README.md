@@ -65,7 +65,11 @@ opcodesifter scan --db 6502.db *.bin
 ~~~
 
 Flags: `--min-len` (default 2), `--max-len` (default 32; raise it for
-long routines), `--jobs`, `-v`. Exit code 2 if any file fails to read.
+long routines), `--jobs`, `-v`, `--variant nmos|65c02` (default
+`nmos`; a database is bound to one variant — scanning a 65C02 corpus
+into an NMOS database, or vice versa, is an error, since fingerprints
+from different CPUs must not mix). Exit code 2 if any file fails to
+read or the variant guard trips.
 
 Query the database with a JSON spec (typed expressions, no `eval`):
 
@@ -148,6 +152,7 @@ cargo test --workspace     # 66 tests
 
 Fixtures in `testdata/`: `sample.bin`, `golden.bin` (ADC/LDA math
 routines), `framebuffer.bin` (105-byte framebuffer routine),
-`rts.bin` (`RTS`-terminated routine + bounded loop). The query and
+`rts.bin` (`RTS`-terminated routine + bounded loop), `c02.bin`
+(65C02-only opcodes, scanned with `--variant 65c02`). The query and
 optimize test suites scan them end-to-end (scan → query / export /
 optimize) as regression tests.

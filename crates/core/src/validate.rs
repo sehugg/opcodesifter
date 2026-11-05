@@ -12,7 +12,7 @@
 //! `RTS`, …) pass validation here; they are rejected later by the
 //! executor's PC-escape check, which is the correct layering.
 
-use crate::opcode::{opcode, AddrMode};
+use crate::opcode::{opcode, opcode_for, AddrMode, CpuVariant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ValidateError {
@@ -23,9 +23,14 @@ pub enum ValidateError {
     BranchToSelf { offset: usize },
 }
 
-/// Validate `bytes` as a complete fragment. Returns the number of
-/// instructions on success.
+/// Validate `bytes` as a complete fragment (NMOS table).
+/// Returns the number of instructions on success.
 pub fn validate_fragment(bytes: &[u8]) -> Result<usize, ValidateError> {
+    validate_fragment_for(CpuVariant::Nmos, bytes)
+}
+
+/// Validate `bytes` as a complete fragment for a CPU variant.
+pub fn validate_fragment_for(variant: CpuVariant, bytes: &[u8]) -> Result<usize, ValidateError> {
     if bytes.is_empty() {
         return Err(ValidateError::Empty);
     }
@@ -33,7 +38,7 @@ pub fn validate_fragment(bytes: &[u8]) -> Result<usize, ValidateError> {
     let mut count = 0usize;
     while i < bytes.len() {
         let op_byte = bytes[i];
-        let op = opcode(op_byte);
+        let op = opcode_for(variant, op_byte);
         if !op.legal {
             return Err(ValidateError::IllegalOpcode { offset: i, opcode: op_byte });
         }
@@ -41,9 +46,16 @@ pub fn validate_fragment(bytes: &[u8]) -> Result<usize, ValidateError> {
         if len == 0 || i + len > bytes.len() {
             return Err(ValidateError::Overrun { offset: i });
         }
-        if op.mode == AddrMode::Branch {
-            let rel = bytes[i + 1] as i8 as i32;
-            let target = i as i32 + 2 + rel;
+        // Branch target containment: 2-byte branches (incl. BRA)
+        // have the offset at i+1; 65C02 BBR/BBS have it at i+2.
+        let branch = match op.mode {
+            AddrMode::Branch => Some((i + 2, i + 1)),
+            AddrMode::ZeroPageBitBranch => Some((i + 3, i + 2)),
+            _ => None,
+        };
+        if let Some((insn_end, rel_at)) = branch {
+            let rel = bytes[rel_at] as i8 as i32;
+            let target = insn_end as i32 + rel;
             if target == i as i32 {
                 return Err(ValidateError::BranchToSelf { offset: i });
             }
@@ -93,6 +105,24 @@ pub fn validate_sequence(bytes: &[u8], start: usize, maxlen: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cmos65_validate() {
+        use CpuVariant::Cmos65;
+        // INC A is 65C02-only
+        assert!(validate_fragment_for(Cmos65, &[0x1a]).is_ok());
+        assert!(validate_fragment(&[0x1a]).is_err());
+        // BRA to fragment end OK, to self / out of range rejected
+        assert!(validate_fragment_for(Cmos65, &[0x80, 0x00]).is_ok());
+        assert!(validate_fragment_for(Cmos65, &[0x80, 0xfe]).is_err()); // to self
+        assert!(validate_fragment_for(Cmos65, &[0x80, 0x7f]).is_err()); // out of range
+        // BBR zp,bit,rel: rel at byte 3, target = i+3+rel
+        assert!(validate_fragment_for(Cmos65, &[0x0f, 0x20, 0x00]).is_ok()); // to end
+        assert!(validate_fragment_for(Cmos65, &[0x0f, 0x20, 0xfd]).is_err()); // to self
+        assert!(validate_fragment_for(Cmos65, &[0x0f, 0x20]).is_err()); // overrun
+        // STP is never fragment-legal
+        assert!(validate_fragment_for(Cmos65, &[0xdb]).is_err());
+    }
 
     #[test]
     fn empty_is_invalid() {

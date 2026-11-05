@@ -7,14 +7,15 @@
 //! exactly as supplied, plus byte offset), are sent in per-file
 //! batches to a single writer thread, and are stored with dedup.
 
-use opcodesifter_core::canon::{canonicalize, CanonError};
+use opcodesifter_core::canon::{canonicalize_for, CanonError};
 use opcodesifter_core::executor::{Executor, SimError};
 use opcodesifter_core::fingerprint::{fingerprints, is_boring, is_too_much, noop_fingerprints, Fingerprint};
+use opcodesifter_core::opcode::CpuVariant;
 use opcodesifter_core::provenance::Provenance;
-use opcodesifter_core::validate::{validate_fragment, ValidateError};
+use opcodesifter_core::validate::{validate_fragment_for, ValidateError};
 use opcodesifter_core::vector::{test_vectors, TestVector};
 use opcodesifter_core::Outputs;
-use opcodesifter_executor_6502::new_executor;
+use opcodesifter_executor_6502::AnyExecutor;
 use opcodesifter_store::{BatchStats, FragmentRecord, Store};
 use rayon::prelude::*;
 use std::collections::HashSet;
@@ -30,6 +31,8 @@ pub struct ScanOptions {
     pub jobs: usize,
     pub min_len: usize,
     pub max_len: usize,
+    /// CPU variant whose decode table + executor semantics apply.
+    pub variant: CpuVariant,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -136,8 +139,9 @@ fn scan_bytes(
     noop: &Fingerprint,
     min_len: usize,
     max_len: usize,
+    variant: CpuVariant,
 ) -> (Vec<FragmentRecord>, Tallies) {
-    let mut executor = new_executor();
+    let mut executor = AnyExecutor::for_variant(variant);
     let mut records = Vec::new();
     let mut t = Tallies::default();
     // Canonical bytes -> execution outcome. Real corpora repeat the
@@ -160,7 +164,7 @@ fn scan_bytes(
             t.considered += 1;
 
             // 1. validate
-            match validate_fragment(raw) {
+            match validate_fragment_for(variant, raw) {
                 Ok(_) => t.validated += 1,
                 Err(ValidateError::IllegalOpcode { .. }) => {
                     t.illegal_opcode += 1;
@@ -179,7 +183,7 @@ fn scan_bytes(
 
             // 2. canonicalize (on a copy; raw bytes stay untouched)
             let mut canon = raw.to_vec();
-            if let Err(e) = canonicalize(&mut canon) {
+            if let Err(e) = canonicalize_for(variant, &mut canon) {
                 t.canon_failed += 1;
                 match e {
                     CanonError::SecondIndirectBase => t.second_indirect_base += 1,
@@ -290,12 +294,28 @@ fn scan_bytes(
 
 pub fn scan_files(opts: &ScanOptions) -> Result<ScanOutcome, String> {
     // Open/create the DB here so a bad path fails before any scanning.
+    // A database is bound to one CPU variant: fingerprints from NMOS
+    // and 65C02 must not mix (same bytes can mean different things,
+    // e.g. decimal ADC). Mismatch is a hard error, not a silent merge.
     {
         let store = if opts.create {
             Store::create(&opts.db).map_err(|e| e.to_string())?
         } else {
             Store::open(&opts.db).map_err(|e| e.to_string())?
         };
+        // No key yet = fresh database, any variant is fine.
+        if let Some(existing) = store.get_meta("variant").map_err(|e| e.to_string())? {
+            if existing != opts.variant.name() {
+                return Err(format!(
+                    "database {} was scanned with variant '{existing}', not '{}' — use a separate database per variant",
+                    opts.db.display(),
+                    opts.variant.name()
+                ));
+            }
+        }
+        store
+            .set_meta("variant", opts.variant.name())
+            .map_err(|e| e.to_string())?;
         drop(store);
     }
 
@@ -336,6 +356,7 @@ pub fn scan_files(opts: &ScanOptions) -> Result<ScanOutcome, String> {
     let verbose = opts.verbose;
     let min_len = opts.min_len;
     let max_len = opts.max_len;
+    let variant = opts.variant;
 
     let file_results: Vec<FileResult> = pool.install(|| {
         files
@@ -353,7 +374,7 @@ pub fn scan_files(opts: &ScanOptions) -> Result<ScanOutcome, String> {
                         }
                     }
                 };
-                let (records, tallies) = scan_bytes(&source, &bytes, &vecs, &noop, min_len, max_len);
+                let (records, tallies) = scan_bytes(&source, &bytes, &vecs, &noop, min_len, max_len, variant);
                 if verbose {
                     eprintln!(
                         "#file {} bytes={} stored={} considered={}",
@@ -426,7 +447,48 @@ mod tests {
             jobs: 2,
             min_len: 2,
             max_len: 32,
+            variant: CpuVariant::Nmos,
         }
+    }
+
+    #[test]
+    fn scan_65c02_finds_cmos65_only_opcodes() {
+        // testdata/c02.bin: INC A; STA $20 | PHX; INC A; PLX
+        let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/c02.bin");
+        assert!(src.exists());
+        let db = temp_db();
+        let mut o = opts(db.clone(), vec![src.clone()]);
+        o.variant = CpuVariant::Cmos65;
+        let outcome = scan_files(&o).unwrap();
+        assert!(outcome.file_errors.is_empty());
+        let store = Store::open(&db).unwrap();
+        assert_eq!(store.db_variant().unwrap(), "65c02");
+        // INC A; STA $20 was stored with provenance at offset 0.
+        let frags = store.export_clusters().unwrap();
+        let found = frags.iter().flat_map(|c| &c.members).any(|m| m.insns == vec![0x1a, 0x85, 0x20]);
+        assert!(found, "INC A; STA $20 must be stored under 65c02");
+        // The variant guard rejects an NMOS scan into this DB.
+        let err = match scan_files(&opts(db.clone(), vec![src.clone()])) {
+            Err(e) => e,
+            Ok(_) => panic!("expected variant guard error"),
+        };
+        assert!(err.contains("65c02"), "guard must mention stored variant: {err}");
+        // And the same corpus under NMOS stores no INC A fragment
+        // (0x1A is illegal there).
+        let db2 = temp_db();
+        let outcome2 = scan_files(&opts(db2.clone(), vec![src.clone()])).unwrap();
+        let store2 = Store::open(&db2).unwrap();
+        let _ = outcome2;
+        let found2 = store2
+            .export_clusters()
+            .unwrap()
+            .iter()
+            .flat_map(|c| &c.members)
+            .any(|m| m.insns == vec![0x1a, 0x85, 0x20]);
+        assert!(!found2);
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_file(&db2);
     }
 
     #[test]
