@@ -27,6 +27,9 @@ pub struct Occurrence {
     pub addr: u16,
     /// The raw, un-canonicalized bytes.
     pub raw: Vec<u8>,
+    /// Hardware regions the raw bytes touch (`platform::hw_mask`);
+    /// 0 when the platform is unknown or nothing is touched.
+    pub hw_mask: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

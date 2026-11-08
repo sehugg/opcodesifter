@@ -3,6 +3,7 @@
 //! Exit codes (DESIGN.md §10): 0 ok, 1 usage/query error, 2 scan error.
 
 use clap::{Parser, Subcommand};
+use opcodesifter_cli::catalog::{list_by_tag, load_probes, run_tag};
 use opcodesifter_cli::export::{export_jsonl, export_trusted};
 use opcodesifter_cli::liveness::run_liveness;
 use opcodesifter_cli::promote::{run_promote, LevelFilter, PromoteOptions};
@@ -21,6 +22,33 @@ use std::path::PathBuf;
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum CatalogCmd {
+    /// Derive tags for every cluster (idempotent: replaces all
+    /// `auto:*` tags, keeps `manual` ones; needs no rescan).
+    Tag {
+        /// SQLite database path.
+        #[arg(long)]
+        db: PathBuf,
+        /// Extra directory of probe `*.json` files (a JSON array of
+        /// {name, tag, spec}); the starter set is always included.
+        #[arg(long)]
+        probes: Option<PathBuf>,
+    },
+    /// List the clusters carrying a tag (e.g. `algo:mul10`, `hw:vic:w`).
+    List {
+        /// SQLite database path.
+        #[arg(long)]
+        db: PathBuf,
+        /// Tag to list.
+        #[arg(long)]
+        tag: String,
+        /// Maximum clusters to print.
+        #[arg(long)]
+        limit: Option<usize>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -90,6 +118,11 @@ enum Cmd {
         /// Worker threads (default: rayon default = #CPUs).
         #[arg(long)]
         jobs: Option<usize>,
+    },
+    /// Catalog of interesting routines (DESIGN-phase3.md §3).
+    Catalog {
+        #[command(subcommand)]
+        cmd: CatalogCmd,
     },
     /// Export clusters for optimizer consumers (JSONL, DESIGN.md §9.2).
     Export {
@@ -350,6 +383,35 @@ fn main() {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }
+        },
+        Cmd::Catalog { cmd } => match cmd {
+            CatalogCmd::Tag { db, probes } => {
+                let result = load_probes(probes.as_deref()).and_then(|p| run_tag(&db, &p));
+                match result {
+                    Ok(r) => {
+                        println!("clusters={} tags_written={}", r.clusters, r.tags_written);
+                        for (name, n) in &r.probe_hits {
+                            println!("  probe {name}: {n} cluster(s)");
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            CatalogCmd::List { db, tag, limit } => match list_by_tag(&db, &tag, limit) {
+                Ok(lines) => {
+                    for l in &lines {
+                        println!("{l}");
+                    }
+                    println!("{} cluster(s)", lines.len());
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            },
         },
         Cmd::Export { db, out, trusted } => {
             let store = match Store::open(&db) {

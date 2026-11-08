@@ -7,6 +7,7 @@
 //! - [`vector`] — deterministic 64 KiB test vectors
 //! - [`fingerprint`] — symbols, outputs, fingerprints, boring filter
 //! - [`executor`] — the `Executor` trait seam + `SimError`
+//! - [`platform`] — hardware region tables and the pre-canonicalization hw mask
 //! - [`provenance`] — source file + offset for every fragment
 
 pub mod canon;
@@ -14,6 +15,7 @@ pub mod executor;
 pub mod fingerprint;
 pub mod liveness;
 pub mod opcode;
+pub mod platform;
 pub mod provenance;
 pub mod validate;
 pub mod vector;

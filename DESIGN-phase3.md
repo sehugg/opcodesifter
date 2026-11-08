@@ -1,6 +1,6 @@
 # Phase 3 Design: Corpus Catalog (images, provenance, tags, in-situ unpacking)
 
-**Status:** Phase 3.1 in progress; 3.2–3.4 designed, not started.
+**Status:** 3.1 done; 3.2 tagger done (guards in promote/optimize pending); 3.3 first cut done (no probe verification, no memcpy/memset); 3.4 designed.
 **Date:** 2026-11-08
 **Audience:** implementers of the catalog work
 **Companion to:** `DESIGN.md` (architecture), `DESIGN-phase2.md` (liveness, promotion)
@@ -82,7 +82,7 @@ duplicates are skipped and counted. The check also consults
 `files.sha256` already in the DB, so incremental scans don't rescan
 the same ROM under a different path.
 
-### 1.5 Schema (`schema_version = 3`)
+### 1.5 Schema (`schema_version = 4`)
 
 ```sql
 files(id, filename UNIQUE,            -- locator
@@ -101,7 +101,7 @@ tags(cluster_id, tag, source, score REAL,
   Bytes are stored so the catalog never needs the corpus.
 - `tags` is created empty in 3.1 and filled by 3.3. `source` is
   `auto:<pass>` (rebuildable) or `manual`.
-- A database without `meta.schema_version = 3` is refused with a
+- A database without `meta.schema_version = 4` is refused with a
   "rescan with --create" message (the same convention as vector-set
   mismatches). `sources` keeps file-level provenance only, as decided
   in the last commit; per-occurrence data lives in `contexts` and the

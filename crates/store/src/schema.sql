@@ -52,6 +52,9 @@ CREATE INDEX IF NOT EXISTS idx_tags_tag ON tags(tag);
 CREATE TABLE IF NOT EXISTS sources(
   fragid INTEGER NOT NULL REFERENCES fragments(id),
   fileid INTEGER NOT NULL REFERENCES files(id),
+  -- OR of platform::hw_mask over this file's occurrences of the
+  -- fragment (regions the raw bytes touch; canonicalization hides them).
+  hw_mask INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (fragid, fileid)
 ) WITHOUT ROWID;
 

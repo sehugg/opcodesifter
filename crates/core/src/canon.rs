@@ -229,4 +229,17 @@ mod tests {
             Err(CanonError::SecondIndirectBase)
         );
     }
+
+    /// Phase 3.2 soundness: canonicalization erases *which* address was
+    /// touched, so a VIC register write and a plain RAM write are the
+    /// same fragment. Anything downstream that treats a cluster as
+    /// "pure RAM semantics" must know the hardware mask was lost here.
+    #[test]
+    fn hardware_and_ram_addresses_canonicalize_identically() {
+        let vic = canon(&[0xa9, 0x01, 0x8d, 0x20, 0xd0]).unwrap(); // LDA #1; STA $D020
+        let ram = canon(&[0xa9, 0x01, 0x8d, 0x00, 0x04]).unwrap(); // LDA #1; STA $0400
+        assert_eq!(vic, ram);
+        // Zero page too: C64 $01 (bank switching) vs. plain $55.
+        assert_eq!(canon(&[0xa5, 0x01]).unwrap(), canon(&[0xa5, 0x55]).unwrap());
+    }
 }

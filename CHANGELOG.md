@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+### Phase 3.3 — catalog tags and probes (DESIGN-phase3.md §3)
+
+- `opcodesifter catalog tag --db DB [--probes DIR]`: derives per-cluster
+  tags from the database alone (no rescan) into the `tags` table:
+  `platform:*`, `spread:*`, `shape:*` (loop/branchy/straight/ends-rts/
+  calls/const-time), `hw:<region>:<r|w>` / `hw:none` / `hw:indirect`,
+  `title:*` (only for clusters in <= 3 titles) and `algo:*` from probes.
+  Idempotent: replaces `auto:*` rows, keeps `manual` ones.
+- `opcodesifter catalog list --db DB --tag T`: best realization, original
+  location (file @addr) and all tags of each matching cluster.
+- `probes/starter.json` (embedded in the binary): neg8, abs8, nibble-swap,
+  mul3, mul10, hex-to-ascii, popcount, min8, max8, inc16, dec16. Probes
+  constrain only the outputs they list, so a realization longer than the
+  probe's `max_len` (default 12 bytes) does not count. Probe tags carry
+  score 0.5: matched on the test vectors only, not proven.
+
+### Phase 3.2 — hardware-touch tagging (DESIGN-phase3.md §2)
+
+- New `core::platform`: region tables for Apple ][, C64, 2600 (TIA/RIOT
+  mirrors, WSYNC, bank-switch hotspots) and NES, and `hw_mask`, computed
+  by the scanner on the *raw* bytes before canonicalization.
+- Schema version 4: `sources.hw_mask` (ORed per fragment/file). Version 3
+  databases are refused; rescan with `--create`.
+- Confirmed hazard: `STA $D020` and `STA $0400` canonicalize to identical
+  bytes (test in `canon.rs`), so such fragments share a cluster; neither
+  `optimize` nor `promote` yet looks at `hw_mask`.
+
 ### Phase 3.1 — corpus images and catalog schema (DESIGN-phase3.md §1)
 
 - New `opcodesifter-loader` crate: opens Apple ][ DSK/DO/PO (DOS 3.3 and

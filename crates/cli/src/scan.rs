@@ -15,6 +15,9 @@ use opcodesifter_core::canon::{canonicalize_for, CanonError};
 use opcodesifter_core::executor::{Executor, SimError};
 use opcodesifter_core::fingerprint::{fingerprints, is_boring, is_too_much, noop_fingerprints, Fingerprint};
 use opcodesifter_core::opcode::CpuVariant;
+use opcodesifter_core::platform::{hw_mask, Machine};
+#[cfg(test)]
+use opcodesifter_core::platform::HW_INDIRECT;
 use opcodesifter_core::provenance::{Occurrence, Provenance};
 use opcodesifter_core::validate::{discover_boundaries, validate_fragment_for, ValidateError};
 use opcodesifter_core::vector::{test_vectors, TestVector, VECTOR_SET};
@@ -155,6 +158,17 @@ struct FileResult {
 
 /// Scan one image's bytes. Pure with respect to the DB — returns
 /// records + tallies; the writer thread does all SQL.
+/// Loader platform -> core region table (`Flat` has none).
+fn machine_of(p: Platform) -> Option<Machine> {
+    match p {
+        Platform::Apple2 => Some(Machine::Apple2),
+        Platform::C64 => Some(Machine::C64),
+        Platform::A26 => Some(Machine::A26),
+        Platform::Nes => Some(Machine::Nes),
+        Platform::Flat => None,
+    }
+}
+
 fn scan_bytes(
     img: &Image,
     vecs: &[TestVector],
@@ -166,11 +180,16 @@ fn scan_bytes(
 ) -> (Vec<FragmentRecord>, Tallies) {
     let bytes = &img.bytes[..];
     // Where this window sits in the image, for the exemplar table.
+    let machine = machine_of(img.platform);
     let provenance_at = |offset: usize, raw: &[u8]| {
+        // Hardware touches are read off the raw bytes here, before
+        // canonicalization erases the addresses (DESIGN-phase3.md §2).
+        let hw_mask = machine.map_or(0, |m| hw_mask(m, variant, raw));
         Provenance::new(img.locator.clone()).with_occurrence(Occurrence {
             offset: offset as u32,
             addr: img.base.wrapping_add(offset as u16),
             raw: raw.to_vec(),
+            hw_mask,
         })
     };
     let mut executor = AnyExecutor::for_variant(variant);
@@ -794,6 +813,43 @@ mod tests {
         assert_eq!(e.filename, src.display().to_string());
         let _ = std::fs::remove_file(&db);
         let _ = std::fs::remove_file(&src);
+    }
+
+    /// The soundness hazard behind Phase 3.2: `STA $D020` and `STA $0400`
+    /// share one canonical fragment, but each file's `sources.hw_mask`
+    /// remembers whether *its* occurrence touched hardware.
+    #[test]
+    fn hw_mask_distinguishes_canonically_identical_fragments() {
+        // LDA $55; CLC; ADC #1; STA <target>   (PRG at $C000)
+        let build = |name: &str, target: [u8; 2]| {
+            let mut prg = vec![0x00, 0xc0, 0xa5, 0x55, 0x18, 0x69, 0x01, 0x8d];
+            prg.extend(target);
+            temp_file(name, &prg)
+        };
+        let vic = build("hw_vic.prg", [0x20, 0xd0]);
+        let ram = build("hw_ram.prg", [0x00, 0x04]);
+        let db = temp_db();
+        let outcome = scan_files(&opts(db.clone(), vec![vic.clone(), ram.clone()])).unwrap();
+        assert!(outcome.file_errors.is_empty(), "{:?}", outcome.file_errors);
+
+        let store = Store::open(&db).unwrap();
+        let vic_bit = 1u64 << 3; // vic is region 1: write bit = 2*1+1
+        let mut shared = 0;
+        for id in 1..=store.fragment_count().unwrap() {
+            let masks = store.hw_masks_for(id).unwrap();
+            // Ignore the indirect flag: misaligned windows can set it.
+            let m: Vec<u64> = masks.iter().map(|(_, m)| *m & !HW_INDIRECT).collect();
+            // Prefixes without the STA occur in both files with mask 0;
+            // the ones including it must differ per file.
+            if m.len() == 2 && m.iter().any(|&x| x != 0) {
+                shared += 1;
+                assert!(m.contains(&vic_bit) && m.contains(&0), "{m:?}");
+            }
+        }
+        assert!(shared > 0, "expected a fragment occurring in both files");
+        for p in [vic, ram, db] {
+            let _ = std::fs::remove_file(&p);
+        }
     }
 
     #[test]

@@ -21,7 +21,7 @@ pub const SCHEMA: &str = include_str!("schema.sql");
 
 /// Bumped when the table shapes change incompatibly. Databases with
 /// any other value (or none) are refused: rescan with `--create`.
-pub const SCHEMA_VERSION: &str = "3";
+pub const SCHEMA_VERSION: &str = "4";
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -107,6 +107,26 @@ pub struct FragmentHit {
     pub cluster_id: i64,
     /// Filenames this fragment occurs in, ordered by filename.
     pub sources: Vec<String>,
+}
+
+/// A row of the `tags` table.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TagRow {
+    pub cluster_id: i64,
+    pub tag: String,
+    /// `auto:<pass>` (rebuildable) or `manual`.
+    pub source: String,
+    pub score: f64,
+}
+
+/// One (cluster, file) occurrence set with its hardware mask.
+#[derive(Clone, Debug)]
+pub struct SourceRow {
+    pub cluster_id: i64,
+    pub platform: String,
+    pub filename: String,
+    pub member: Option<String>,
+    pub hw_mask: u64,
 }
 
 /// One fragment in a cluster (export view).
@@ -308,6 +328,9 @@ impl Store {
             // once instead of inserting/selecting per record.
             let mut file_ids: std::collections::HashMap<String, i64> =
                 std::collections::HashMap::new();
+            let mut or_mask = tx.prepare_cached(
+                "UPDATE sources SET hw_mask = hw_mask | ? WHERE fragid = ? AND fileid = ?",
+            )?;
             let mut insert_print = tx.prepare_cached(
                 "INSERT OR IGNORE INTO prints (fragid, sym, vec) VALUES (?, ?, ?)",
             )?;
@@ -350,6 +373,14 @@ impl Store {
                 let n = insert_source.execute(params![fragid, fileid])?;
                 if n == 1 {
                     stats.new_sources += 1;
+                }
+                // Masks are ORed across occurrences (the same canonical
+                // fragment may touch different regions in one file).
+                if let Some(occ) = &rec.provenance.occurrence {
+                    if occ.hw_mask != 0 {
+                        // u64 bit pattern stored in SQLite's signed integer.
+                        or_mask.execute(params![occ.hw_mask as i64, fragid, fileid])?;
+                    }
                 }
                 // The first occurrence that creates a fragment is its
                 // exemplar. Records arrive in image order, so this is
@@ -640,6 +671,78 @@ impl Store {
                 },
             )
             .optional()?)
+    }
+
+    /// Replace every rebuildable (`auto:*`) tag with `tags`, in one
+    /// transaction; `manual` tags are untouched. Returns rows written.
+    pub fn replace_auto_tags(&mut self, tags: &[TagRow]) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM tags WHERE source LIKE 'auto:%'", [])?;
+        let mut n = 0;
+        {
+            let mut ins = tx.prepare_cached(
+                "INSERT OR REPLACE INTO tags (cluster_id, tag, source, score) VALUES (?, ?, ?, ?)",
+            )?;
+            for t in tags {
+                n += ins.execute(params![t.cluster_id, t.tag, t.source, t.score])?;
+            }
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// Tags of one cluster, ordered by tag then source.
+    pub fn tags_for(&self, cluster_id: i64) -> Result<Vec<TagRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT cluster_id, tag, source, score FROM tags WHERE cluster_id = ? \
+             ORDER BY tag, source",
+        )?;
+        let rows = stmt.query_map(params![cluster_id], |r| {
+            Ok(TagRow { cluster_id: r.get(0)?, tag: r.get(1)?, source: r.get(2)?, score: r.get(3)? })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Cluster ids carrying `tag`, ascending.
+    pub fn clusters_with_tag(&self, tag: &str) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT cluster_id FROM tags WHERE tag = ? ORDER BY cluster_id",
+        )?;
+        let rows = stmt.query_map(params![tag], |r| r.get(0))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// One row per (fragment, file) occurrence set: the inputs the
+    /// catalog tagger needs (platform spread, hardware, titles).
+    pub fn cluster_source_rows(&self) -> Result<Vec<SourceRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT fr.cluster_id, f.platform, f.filename, f.member, s.hw_mask \
+             FROM sources s JOIN fragments fr ON fr.id = s.fragid \
+             JOIN files f ON f.id = s.fileid ORDER BY fr.cluster_id, f.filename",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(SourceRow {
+                cluster_id: r.get(0)?,
+                platform: r.get(1)?,
+                filename: r.get(2)?,
+                member: r.get(3)?,
+                hw_mask: r.get::<_, i64>(4)? as u64,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Per-file hardware masks of a fragment, as `(platform, mask)`
+    /// (masks are interpreted via that platform's region table).
+    pub fn hw_masks_for(&self, fragid: i64) -> Result<Vec<(String, u64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT f.platform, s.hw_mask FROM sources s JOIN files f ON f.id = s.fileid \
+             WHERE s.fragid = ? ORDER BY f.filename",
+        )?;
+        let rows = stmt.query_map(params![fragid], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
     /// Insert (or replace) liveness contexts in one transaction.

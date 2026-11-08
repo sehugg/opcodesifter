@@ -11,6 +11,7 @@
 //! → SQL intersection in [`Store::query_by_fingerprint`].
 //! Export: [`Store::export_clusters`] → Pareto filter → JSONL.
 
+pub mod catalog;
 pub mod export;
 pub mod liveness;
 pub mod optimize;
