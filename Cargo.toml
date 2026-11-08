@@ -4,6 +4,7 @@ members = [
     "crates/core",
     "crates/executor-6502",
     "crates/store",
+    "crates/loader",
     "crates/cli",
 ]
 

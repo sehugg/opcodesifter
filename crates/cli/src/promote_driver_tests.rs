@@ -38,6 +38,7 @@ fn scan(db: &Path, corpus: &[u8]) -> PromoteReport {
         max_len: 8,
         variant: CpuVariant::Nmos,
         decode_first: false,
+        platform: None,
     };
     let _outcome = scan_files(&opts).unwrap();
     run_promote(db, &PromoteOptions::default()).unwrap()
@@ -103,6 +104,7 @@ fn promote_level_filter_dense_skips_exhaustive() {
         max_len: 8,
         variant: CpuVariant::Nmos,
         decode_first: false,
+        platform: None,
     };
     scan_files(&opts).unwrap();
     let report = run_promote(

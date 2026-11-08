@@ -1,8 +1,9 @@
 //! Liveness post-pass (DESIGN-phase2.md §2.9 L4): fills the
 //! `contexts` table for every stored occurrence.
 //!
-//! The pass rereads each corpus file exactly once (through the
-//! `sources` provenance), computes the live-out set of every
+//! The pass rereads each corpus image exactly once (through the
+//! `sources` provenance; `files.filename` is a loader locator, so
+//! container members resolve too), computes the live-out set of every
 //! occurrence via [`opcodesifter_core::liveness::live_out`],
 //! and writes one row per occurrence. It is idempotent —
 //! rerunning replaces rows (`INSERT OR REPLACE`).
@@ -52,6 +53,9 @@ pub fn run_liveness(db_path: &Path, jobs: Option<usize>) -> Result<LivenessRepor
     for (fragid, insns, filename) in rows {
         by_file.entry(filename).or_default().push((fragid, insns));
     }
+    // Containers must be split the way the scan split them, which can
+    // depend on a forced platform: it is stored per image.
+    let platforms = store.file_platforms().map_err(|e| e.to_string())?;
     let files: Vec<(String, Vec<(i64, Vec<u8>)>)> = by_file.into_iter().collect();
 
     let pool = rayon::ThreadPoolBuilder::new()
@@ -61,7 +65,12 @@ pub fn run_liveness(db_path: &Path, jobs: Option<usize>) -> Result<LivenessRepor
     let results: Vec<(Vec<ContextRecord>, Option<String>)> = pool.install(|| {
         files
             .par_iter()
-            .map(|(filename, occs)| compute_file(filename, occs, variant))
+            .map(|(filename, occs)| {
+                let forced = platforms
+                    .get(filename)
+                    .and_then(|p| opcodesifter_loader::Platform::parse(p));
+                compute_file(filename, occs, variant, forced)
+            })
             .collect()
     });
 
@@ -85,10 +94,11 @@ fn compute_file(
     filename: &str,
     occs: &[(i64, Vec<u8>)],
     variant: CpuVariant,
+    forced: Option<opcodesifter_loader::Platform>,
 ) -> (Vec<ContextRecord>, Option<String>) {
-    let bytes = match std::fs::read(filename) {
-        Ok(b) => b,
-        Err(e) => return (Vec::new(), Some(format!("{filename}: read failed: {e}"))),
+    let bytes = match opcodesifter_loader::load_locator(filename, forced) {
+        Ok(img) => img.bytes,
+        Err(e) => return (Vec::new(), Some(e)),
     };
     let mut out: Vec<ContextRecord> = Vec::new();
     for (fragid, insns) in occs {
@@ -207,6 +217,7 @@ mod tests {
             max_len: 32,
             variant: CpuVariant::Nmos,
             decode_first: false,
+            platform: None,
         })
         .unwrap();
         assert!(out.tallies.stored > 0);

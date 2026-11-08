@@ -54,7 +54,13 @@ enum Cmd {
         /// targets) instead of every byte offset.
         #[arg(long)]
         decode_first: bool,
-        /// Corpus files to scan.
+        /// Force the platform used to open containers: apple2, c64,
+        /// a26, nes or flat (default: detect from extension, magic
+        /// bytes and directory names such as `c64/` or `Atari 2600/`).
+        #[arg(long)]
+        platform: Option<String>,
+        /// Corpus files or directories to scan (directories are walked
+        /// recursively for dsk/do/po/d64/prg/a26/nes/bin/rom).
         files: Vec<PathBuf>,
     },
     /// Query the database by function spec (JSON, DESIGN.md §9.1).
@@ -179,6 +185,7 @@ fn main() {
             max_len,
             variant,
             decode_first,
+            platform,
             files,
         } => {
             if min_len > max_len || min_len == 0 {
@@ -188,6 +195,16 @@ fn main() {
             let Some(variant) = opcodesifter_core::opcode::CpuVariant::parse(&variant) else {
                 eprintln!("error: unknown variant '{variant}' (expected nmos or 65c02)");
                 std::process::exit(2);
+            };
+            let platform = match platform.as_deref() {
+                None => None,
+                Some(name) => match opcodesifter_loader::Platform::parse(name) {
+                    Some(p) => Some(p),
+                    None => {
+                        eprintln!("error: unknown platform '{name}' (expected apple2, c64, a26, nes or flat)");
+                        std::process::exit(2);
+                    }
+                },
             };
             let opts = ScanOptions {
                 db,
@@ -199,10 +216,15 @@ fn main() {
                 max_len,
                 variant,
                 decode_first,
+                platform,
             };
             match scan_files(&opts) {
                 Ok(outcome) => {
                     outcome.tallies.print();
+                    eprintln!(
+                        "images: {} found, {} duplicate (skipped)",
+                        outcome.images, outcome.duplicate_images
+                    );
                     eprintln!(
                         "writer: new_fragments={} existing={} new_sources={}",
                         outcome.writer.new_fragments,

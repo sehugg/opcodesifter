@@ -1,22 +1,27 @@
 //! Parallel corpus scanner (M2).
 //!
-//! For each file, for each offset, for each candidate length in
-//! `min_len..=max_len`: validate → canonicalize → execute on all
-//! test vectors → fingerprint → boring/too-much filter. Survivors
-//! become [`FragmentRecord`]s carrying [`Provenance`] (source path
-//! exactly as supplied), are sent in per-file
-//! batches to a single writer thread, and are stored with dedup.
+//! Corpus paths are first turned into addressed images by
+//! `opcodesifter-loader` (disk images, banked carts and iNES files
+//! yield several; directories are walked; byte-identical images are
+//! scanned once). For each image, for each offset, for each candidate
+//! length in `min_len..=max_len`: validate → canonicalize → execute
+//! on all test vectors → fingerprint → boring/too-much filter.
+//! Survivors become [`FragmentRecord`]s carrying [`Provenance`] (the
+//! image locator plus the occurrence's offset/address/raw bytes), are
+//! sent in per-image batches to a single writer thread, and are
+//! stored with dedup.
 
 use opcodesifter_core::canon::{canonicalize_for, CanonError};
 use opcodesifter_core::executor::{Executor, SimError};
 use opcodesifter_core::fingerprint::{fingerprints, is_boring, is_too_much, noop_fingerprints, Fingerprint};
 use opcodesifter_core::opcode::CpuVariant;
-use opcodesifter_core::provenance::Provenance;
+use opcodesifter_core::provenance::{Occurrence, Provenance};
 use opcodesifter_core::validate::{discover_boundaries, validate_fragment_for, ValidateError};
 use opcodesifter_core::vector::{test_vectors, TestVector, VECTOR_SET};
 use opcodesifter_core::Outputs;
 use opcodesifter_executor_6502::AnyExecutor;
-use opcodesifter_store::{BatchStats, FragmentRecord, Store};
+use opcodesifter_store::{BatchStats, FileMeta, FragmentRecord, Store};
+use opcodesifter_loader::{expand_paths, load_path, Image, Platform};
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -38,6 +43,10 @@ pub struct ScanOptions {
     /// instead of every byte offset. Faster and fewer false
     /// fragments, but overlapping code is not found. Default off.
     pub decode_first: bool,
+    /// Force the platform used to interpret containers
+    /// (`scan --platform`); `None` = detect from extension, magic
+    /// bytes and directory names.
+    pub platform: Option<Platform>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -111,6 +120,12 @@ impl Tallies {
 }
 
 pub struct ScanOutcome {
+    /// Images found in the corpus (members of containers count
+    /// individually).
+    pub images: usize,
+    /// Of those, skipped because identical content (same bytes and
+    /// base address) was already scanned or stored.
+    pub duplicate_images: usize,
     pub tallies: Tallies,
     pub writer: BatchStats,
     pub file_errors: Vec<String>,
@@ -130,16 +145,18 @@ enum CachedOutcome {
 
 struct FileResult {
     source: String,
+    /// Image metadata to register before the records (None for a
+    /// failed read).
+    meta: Option<FileMeta>,
     records: Vec<FragmentRecord>,
     tallies: Tallies,
     error: Option<String>,
 }
 
-/// Scan one file's bytes. Pure with respect to the DB — returns
+/// Scan one image's bytes. Pure with respect to the DB — returns
 /// records + tallies; the writer thread does all SQL.
 fn scan_bytes(
-    source: &str,
-    bytes: &[u8],
+    img: &Image,
     vecs: &[TestVector],
     noop: &Fingerprint,
     min_len: usize,
@@ -147,6 +164,15 @@ fn scan_bytes(
     variant: CpuVariant,
     decode_first: bool,
 ) -> (Vec<FragmentRecord>, Tallies) {
+    let bytes = &img.bytes[..];
+    // Where this window sits in the image, for the exemplar table.
+    let provenance_at = |offset: usize, raw: &[u8]| {
+        Provenance::new(img.locator.clone()).with_occurrence(Occurrence {
+            offset: offset as u32,
+            addr: img.base.wrapping_add(offset as u16),
+            raw: raw.to_vec(),
+        })
+    };
     let mut executor = AnyExecutor::for_variant(variant);
     let mut records = Vec::new();
     let mut t = Tallies::default();
@@ -216,7 +242,7 @@ fn scan_bytes(
                             cycles_max: *cycles_max,
                             n_inputs: *n_inputs,
                             fingerprint: fp.clone(),
-                            provenance: Provenance::new(source.to_string()),
+                            provenance: provenance_at(offset, raw),
                         });
                         t.stored += 1;
                     }
@@ -290,7 +316,7 @@ fn scan_bytes(
                 },
             );
 
-            let provenance = Provenance::new(source.to_string());
+            let provenance = provenance_at(offset, raw);
             records.push(FragmentRecord {
                 insns: canon,
                 cycles_min,
@@ -357,12 +383,62 @@ pub fn scan_files(opts: &ScanOptions) -> Result<ScanOutcome, String> {
         drop(store);
     }
 
+    // Phase A: find every image and decide which to scan. Only
+    // (locator, hash) pairs are kept, so memory stays bounded for
+    // large corpora; duplicates are resolved in input order so the
+    // surviving locator (and thus each exemplar) is deterministic.
+    let paths = expand_paths(&opts.files);
+    let forced = opts.platform;
+    let listed: Vec<Result<Vec<(String, String)>, String>> = paths
+        .par_iter()
+        .map(|p| {
+            load_path(p, forced)
+                .map(|imgs| imgs.into_iter().map(|i| (i.locator, i.sha256)).collect())
+        })
+        .collect();
+    let mut outcome = ScanOutcome {
+        images: 0,
+        duplicate_images: 0,
+        tallies: Tallies::default(),
+        writer: BatchStats::default(),
+        file_errors: Vec::new(),
+    };
+    let known = Store::open(&opts.db).map_err(|e| e.to_string())?;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut keep: HashSet<String> = HashSet::new();
+    for (path, res) in paths.iter().zip(&listed) {
+        let items = match res {
+            Ok(items) => items,
+            Err(e) => {
+                outcome.file_errors.push(format!("{}: {e}", path.display()));
+                continue;
+            }
+        };
+        for (locator, sha) in items {
+            outcome.images += 1;
+            let dup_in_run = !seen.insert(sha.clone());
+            // Same content already stored under a *different* locator
+            // (e.g. the ROM was scanned from another directory). The
+            // same locator is rescanned, which keeps rescans idempotent.
+            let dup_in_db = known
+                .file_with_sha(sha)
+                .map_err(|e| e.to_string())?
+                .is_some_and(|existing| existing != *locator);
+            if dup_in_run || dup_in_db {
+                outcome.duplicate_images += 1;
+            } else {
+                keep.insert(locator.clone());
+            }
+        }
+    }
+    drop(known);
+
     let vecs = test_vectors();
     let noop = noop_fingerprints(&vecs);
     let (tx, rx) = mpsc::channel::<FileResult>();
     let db_path = opts.db.clone();
 
-    // Single writer thread: owns the Store, one transaction per file.
+    // Single writer thread: owns the Store, one transaction per image.
     let writer = std::thread::spawn(move || -> Result<BatchStats, String> {
         let mut store = if std::path::Path::new(&db_path).exists() {
             Store::open(&db_path).map_err(|e| e.to_string())?
@@ -371,6 +447,11 @@ pub fn scan_files(opts: &ScanOptions) -> Result<ScanOutcome, String> {
         };
         let mut total = BatchStats::default();
         while let Ok(fr) = rx.recv() {
+            if let Some(meta) = &fr.meta {
+                // Register even fragment-less images so the catalog
+                // knows they were scanned.
+                store.register_file(meta).map_err(|e| e.to_string())?;
+            }
             if fr.records.is_empty() {
                 continue;
             }
@@ -384,57 +465,77 @@ pub fn scan_files(opts: &ScanOptions) -> Result<ScanOutcome, String> {
         Ok(total)
     });
 
-    // Rayon workers: one file per task, each with its own executor.
+    // Phase B (rayon workers): reload each path that has a selected
+    // image and scan those images, each with its own executor.
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(opts.jobs.max(1))
         .build()
         .map_err(|e| e.to_string())?;
 
-    let files = opts.files.clone();
     let verbose = opts.verbose;
     let min_len = opts.min_len;
     let max_len = opts.max_len;
     let variant = opts.variant;
     let decode_first = opts.decode_first;
+    let keep = &keep;
 
-    let file_results: Vec<FileResult> = pool.install(|| {
-        files
+    let results: Vec<Vec<FileResult>> = pool.install(|| {
+        paths
             .par_iter()
-            .map(|path| {
-                let source = path.display().to_string();
-                let bytes = match std::fs::read(path) {
-                    Ok(b) => b,
+            .zip(listed.par_iter())
+            .filter(|(_, l)| l.as_ref().is_ok_and(|v| v.iter().any(|(loc, _)| keep.contains(loc))))
+            .map(|(path, _)| {
+                let images = match load_path(path, forced) {
+                    Ok(i) => i,
                     Err(e) => {
-                        return FileResult {
-                            source,
+                        return vec![FileResult {
+                            source: path.display().to_string(),
+                            meta: None,
                             records: Vec::new(),
                             tallies: Tallies::default(),
-                            error: Some(format!("read failed: {e}")),
-                        }
+                            error: Some(e),
+                        }]
                     }
                 };
-                let (records, tallies) = scan_bytes(&source, &bytes, &vecs, &noop, min_len, max_len, variant, decode_first);
-                if verbose {
-                    eprintln!(
-                        "#file {} bytes={} stored={} considered={}",
-                        source,
-                        bytes.len(),
-                        tallies.stored,
-                        tallies.considered
-                    );
-                }
-                FileResult { source, records, tallies, error: None }
+                images
+                    .into_iter()
+                    .filter(|img| keep.contains(&img.locator))
+                    .map(|img| {
+                        let (records, tallies) =
+                            scan_bytes(&img, &vecs, &noop, min_len, max_len, variant, decode_first);
+                        if verbose {
+                            eprintln!(
+                                "#file {} bytes={} stored={} considered={}",
+                                img.locator,
+                                img.bytes.len(),
+                                tallies.stored,
+                                tallies.considered
+                            );
+                        }
+                        FileResult {
+                            source: img.locator.clone(),
+                            meta: Some(FileMeta {
+                                filename: img.locator,
+                                platform: img.platform.name().to_string(),
+                                sha256: img.sha256,
+                                container: img.container,
+                                member: img.member,
+                                load_addr: img.base,
+                                origin: img.origin.name().to_string(),
+                                parent_id: None,
+                            }),
+                            records,
+                            tallies,
+                            error: None,
+                        }
+                    })
+                    .collect()
             })
             .collect()
     });
 
-    // Hand batches to the writer (in file order), then close the channel.
-    let mut outcome = ScanOutcome {
-        tallies: Tallies::default(),
-        writer: BatchStats::default(),
-        file_errors: Vec::new(),
-    };
-    for fr in file_results {
+    // Hand batches to the writer (in input order), then close the channel.
+    for fr in results.into_iter().flatten() {
         outcome.tallies.add(&fr.tallies);
         if let Some(ref e) = fr.error {
             outcome.file_errors.push(format!("{}: {}", fr.source, e));
@@ -488,6 +589,7 @@ mod tests {
             max_len: 32,
             variant: CpuVariant::Nmos,
             decode_first: false,
+            platform: None,
         }
     }
 
@@ -658,5 +760,109 @@ mod tests {
         assert_eq!(second.writer.new_sources, 0);
         let _ = std::fs::remove_file(&db);
         let _ = std::fs::remove_file(&src);
+    }
+
+    #[test]
+    fn scan_records_file_metadata_and_exemplar_in_original_form() {
+        // PRG loading at $C000: LDA $55 ; CLC ; ADC #1 ; STA $55
+        // (the zero-page operand canonicalizes to $20).
+        let routine = [0xa5, 0x55, 0x18, 0x69, 0x01, 0x85, 0x55];
+        let mut prg = vec![0x00, 0xc0];
+        prg.extend(routine);
+        let src = temp_file("meta.prg", &prg);
+        let db = temp_db();
+        let outcome = scan_files(&opts(db.clone(), vec![src.clone()])).unwrap();
+        assert!(outcome.file_errors.is_empty(), "{:?}", outcome.file_errors);
+        assert_eq!((outcome.images, outcome.duplicate_images), (1, 0));
+
+        let store = Store::open(&db).unwrap();
+        let plats = store.file_platforms().unwrap();
+        assert_eq!(plats.get(&src.display().to_string()).map(String::as_str), Some("c64"));
+
+        // The fragment is stored canonically (operand $20), but its
+        // exemplar keeps the real operand and the real address.
+        let mut found = None;
+        for id in 1..=store.fragment_count().unwrap() {
+            if let Some(e) = store.exemplar_for(id).unwrap() {
+                if e.orig_bytes == routine {
+                    found = Some(e);
+                }
+            }
+        }
+        let e = found.expect("exemplar with original operand");
+        assert_eq!((e.offset, e.orig_addr), (0, 0xc000));
+        assert_eq!(e.filename, src.display().to_string());
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_file(&src);
+    }
+
+    #[test]
+    fn identical_images_are_scanned_once_even_across_scans() {
+        let bytes = [0xa9, 0x42, 0x85, 0x20, 0xe6, 0x20];
+        let a = temp_file("same_a.bin", &bytes);
+        let b = temp_file("same_b.bin", &bytes);
+        let c = temp_file("same_c.bin", &bytes);
+        let db = temp_db();
+        let first = scan_files(&opts(db.clone(), vec![a.clone(), b.clone()])).unwrap();
+        assert_eq!((first.images, first.duplicate_images), (2, 1));
+        // Another path with the same content, scanned into the existing DB.
+        let second = scan_files(&ScanOptions { create: false, ..opts(db.clone(), vec![c.clone()]) })
+            .unwrap();
+        assert_eq!((second.images, second.duplicate_images), (1, 1));
+        assert_eq!(second.writer.new_fragments + second.writer.existing_fragments, 0);
+        let store = Store::open(&db).unwrap();
+        // Only the first path was registered; first-listed wins.
+        let plats = store.file_platforms().unwrap();
+        assert_eq!(plats.len(), 1);
+        assert!(plats.contains_key(&a.display().to_string()));
+        for p in [a, b, c, db] {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+
+    #[test]
+    fn container_members_scan_and_resolve_for_liveness() {
+        // iNES mapper 0, 1x16K PRG: CLC; ADC $20; STA $20; LDA $20.
+        let mut rom = vec![0u8; 16];
+        rom[..4].copy_from_slice(b"NES\x1a");
+        rom[4] = 1;
+        let mut prg = vec![0xeau8; 16 * 1024];
+        prg[..7].copy_from_slice(&[0x18, 0x65, 0x20, 0x85, 0x20, 0xa5, 0x20]);
+        rom.extend(prg);
+        let src = temp_file("cart.nes", &rom);
+        let db = temp_db();
+        let outcome = scan_files(&opts(db.clone(), vec![src.clone()])).unwrap();
+        assert!(outcome.file_errors.is_empty(), "{:?}", outcome.file_errors);
+        assert!(outcome.tallies.stored > 0);
+
+        let store = Store::open(&db).unwrap();
+        let locator = format!("{}#prg:0", src.display());
+        assert_eq!(store.file_platforms().unwrap().get(&locator).map(String::as_str), Some("nes"));
+        drop(store);
+
+        // Liveness re-reads the image through its locator.
+        let report = crate::liveness::run_liveness(&db, Some(1)).unwrap();
+        assert!(report.file_errors.is_empty(), "{:?}", report.file_errors);
+        assert!(report.computed > 0);
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_file(&src);
+    }
+
+    #[test]
+    fn directories_are_walked_for_known_extensions() {
+        let dir = std::env::temp_dir().join(format!(
+            "opcodesifter-dirscan-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.bin"), [0xa9, 0x01, 0x85, 0x20]).unwrap();
+        std::fs::write(dir.join("sub").join("b.bin"), [0xa9, 0x02, 0x85, 0x20]).unwrap();
+        std::fs::write(dir.join("notes.txt"), b"ignore me").unwrap();
+        let db = temp_db();
+        let outcome = scan_files(&opts(db.clone(), vec![dir.clone()])).unwrap();
+        assert_eq!(outcome.images, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&db);
     }
 }

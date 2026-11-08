@@ -1,0 +1,10 @@
+[package]
+name = "opcodesifter-loader"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Corpus loaders: disk images, cartridges and iNES into addressed images"
+
+[dependencies]
+sha2 = "0.10"

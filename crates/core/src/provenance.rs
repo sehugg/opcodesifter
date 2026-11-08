@@ -17,15 +17,35 @@
 
 use std::fmt;
 
+/// One concrete place a fragment was found: lets the store keep an
+/// exemplar in its original (pre-canonicalization) form.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Occurrence {
+    /// Byte offset within the image.
+    pub offset: u32,
+    /// CPU address of the first byte (image base + offset).
+    pub addr: u16,
+    /// The raw, un-canonicalized bytes.
+    pub raw: Vec<u8>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Provenance {
-    /// Path of the corpus file as supplied to the scanner.
+    /// Locator of the corpus image (a path, or `path#member`) as
+    /// supplied by the scanner.
     pub source: String,
+    /// Where in the image, when known (scanner-produced records).
+    pub occurrence: Option<Occurrence>,
 }
 
 impl Provenance {
     pub fn new(source: impl Into<String>) -> Self {
-        Provenance { source: source.into() }
+        Provenance { source: source.into(), occurrence: None }
+    }
+
+    pub fn with_occurrence(mut self, occ: Occurrence) -> Self {
+        self.occurrence = Some(occ);
+        self
     }
 }
 

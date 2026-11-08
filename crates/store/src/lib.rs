@@ -19,11 +19,17 @@ use std::path::Path;
 
 pub const SCHEMA: &str = include_str!("schema.sql");
 
+/// Bumped when the table shapes change incompatibly. Databases with
+/// any other value (or none) are refused: rescan with `--create`.
+pub const SCHEMA_VERSION: &str = "3";
+
 #[derive(Debug)]
 pub enum StoreError {
     Sqlite(rusqlite::Error),
     Io(std::io::Error),
     MissingSchema,
+    /// Database was written by an older schema (found version or "none").
+    StaleSchema(String),
 }
 
 impl fmt::Display for StoreError {
@@ -37,6 +43,10 @@ impl fmt::Display for StoreError {
                     "database has no fragments table (run with --create first)"
                 )
             }
+            StoreError::StaleSchema(found) => write!(
+                f,
+                "database schema version is {found}, expected {SCHEMA_VERSION} — rescan with --create"
+            ),
         }
     }
 }
@@ -129,7 +139,11 @@ impl Store {
     pub fn open(path: &Path) -> Result<Store> {
         let conn = Connection::open(path)?;
         Self::check_schema(&conn)?;
-        Ok(Store { conn })
+        let store = Store { conn };
+        match store.get_meta("schema_version")? {
+            Some(v) if v == SCHEMA_VERSION => Ok(store),
+            other => Err(StoreError::StaleSchema(other.unwrap_or_else(|| "none".into()))),
+        }
     }
 
     /// Create a new database at `path` and apply the schema.
@@ -143,7 +157,9 @@ impl Store {
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
         Self::finish_setup(&conn)?;
-        Ok(Store { conn })
+        let store = Store { conn };
+        store.set_meta("schema_version", SCHEMA_VERSION)?;
+        Ok(store)
     }
 
     /// In-memory store (tests and ephemeral queries).
@@ -151,7 +167,9 @@ impl Store {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
         Self::finish_setup(&conn)?;
-        Ok(Store { conn })
+        let store = Store { conn };
+        store.set_meta("schema_version", SCHEMA_VERSION)?;
+        Ok(store)
     }
 
     fn check_schema(conn: &Connection) -> Result<()> {
@@ -175,10 +193,6 @@ impl Store {
              PRAGMA synchronous=OFF;
              PRAGMA temp_store=MEMORY;
              CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS files(
-               id INTEGER PRIMARY KEY,
-               filename TEXT NOT NULL UNIQUE
-             );
              CREATE TABLE IF NOT EXISTS contexts(
                fragid INTEGER NOT NULL REFERENCES fragments(id),
                fileid INTEGER NOT NULL REFERENCES files(id),
@@ -297,6 +311,10 @@ impl Store {
             let mut insert_print = tx.prepare_cached(
                 "INSERT OR IGNORE INTO prints (fragid, sym, vec) VALUES (?, ?, ?)",
             )?;
+            let mut insert_exemplar = tx.prepare_cached(
+                "INSERT OR IGNORE INTO exemplars (fragid, fileid, offset, orig_addr, orig_bytes) \
+                 VALUES (?, ?, ?, ?, ?)",
+            )?;
 
             for rec in records {
                 let existing: Option<i64> = select
@@ -332,6 +350,20 @@ impl Store {
                 let n = insert_source.execute(params![fragid, fileid])?;
                 if n == 1 {
                     stats.new_sources += 1;
+                }
+                // The first occurrence that creates a fragment is its
+                // exemplar. Records arrive in image order, so this is
+                // deterministic (DESIGN-phase3.md §1.5).
+                if existing.is_none() {
+                    if let Some(occ) = &rec.provenance.occurrence {
+                        insert_exemplar.execute(params![
+                            fragid,
+                            fileid,
+                            occ.offset as i64,
+                            occ.addr as i64,
+                            occ.raw
+                        ])?;
+                    }
                 }
 
                 // Prints are only needed for new fragments; for a
@@ -537,6 +569,79 @@ impl Store {
         Ok(out)
     }
 
+    /// Register (upsert) an image's metadata; returns its `files.id`.
+    pub fn register_file(&mut self, m: &FileMeta) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO files (filename, platform, sha256, container, member, load_addr, origin, parent_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+             ON CONFLICT(filename) DO UPDATE SET platform = excluded.platform, \
+               sha256 = excluded.sha256, container = excluded.container, \
+               member = excluded.member, load_addr = excluded.load_addr, \
+               origin = excluded.origin, parent_id = excluded.parent_id",
+            params![
+                m.filename,
+                m.platform,
+                m.sha256,
+                m.container,
+                m.member,
+                m.load_addr as i64,
+                m.origin,
+                m.parent_id
+            ],
+        )?;
+        Ok(self.conn.query_row(
+            "SELECT id FROM files WHERE filename = ?",
+            params![m.filename],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Locator of an already-registered image with this content hash
+    /// (incremental-scan dedup).
+    pub fn file_with_sha(&self, sha256: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT filename FROM files WHERE sha256 = ? ORDER BY id LIMIT 1",
+                params![sha256],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// `filename -> platform` for every registered image (the liveness
+    /// pass needs it to re-resolve locators the way the scan did).
+    pub fn file_platforms(&self) -> Result<std::collections::HashMap<String, String>> {
+        let mut stmt = self.conn.prepare("SELECT filename, platform FROM files")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = std::collections::HashMap::new();
+        for r in rows {
+            let (f, p) = r?;
+            out.insert(f, p);
+        }
+        Ok(out)
+    }
+
+    /// The stored exemplar for a fragment, if any.
+    pub fn exemplar_for(&self, fragid: i64) -> Result<Option<Exemplar>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT f.filename, e.offset, e.orig_addr, e.orig_bytes \
+                 FROM exemplars e JOIN files f ON f.id = e.fileid WHERE e.fragid = ?",
+                params![fragid],
+                |r| {
+                    Ok(Exemplar {
+                        filename: r.get(0)?,
+                        offset: r.get(1)?,
+                        orig_addr: r.get::<_, i64>(2)? as u16,
+                        orig_bytes: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
     /// Insert (or replace) liveness contexts in one transaction.
     /// Returns the number of rows written. Idempotent: safe to
     /// rerun the pass.
@@ -637,6 +742,30 @@ pub struct Rule {
     pub method: String,
     /// Human-readable counterexample, present iff refuted.
     pub counterexample: Option<String>,
+}
+
+/// Per-image metadata (DESIGN-phase3.md §1.5), registered before the
+/// image's fragments are stored.
+#[derive(Clone, Debug)]
+pub struct FileMeta {
+    /// Locator (see `opcodesifter-loader`).
+    pub filename: String,
+    pub platform: String,
+    pub sha256: String,
+    pub container: Option<String>,
+    pub member: Option<String>,
+    pub load_addr: u16,
+    pub origin: String,
+    pub parent_id: Option<i64>,
+}
+
+/// First-seen occurrence of a fragment, in original form.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Exemplar {
+    pub filename: String,
+    pub offset: i64,
+    pub orig_addr: u16,
+    pub orig_bytes: Vec<u8>,
 }
 
 /// One liveness context row: the live-out set of one
@@ -949,5 +1078,56 @@ mod tests {
             .unwrap();
         assert_eq!(sym, "A");
         assert_eq!(vec.len(), 16); // one byte per test vector
+    }
+
+    fn temp_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("opcodesifter-store-{tag}-{}.db", std::process::id()))
+    }
+
+    #[test]
+    fn stale_schema_version_is_refused() {
+        let path = temp_path("stale");
+        {
+            let store = Store::create(&path).unwrap();
+            assert_eq!(store.get_meta("schema_version").unwrap().as_deref(), Some(SCHEMA_VERSION));
+            store.set_meta("schema_version", "2").unwrap();
+        }
+        match Store::open(&path) {
+            Err(StoreError::StaleSchema(v)) => assert_eq!(v, "2"),
+            other => panic!("expected StaleSchema, got {:?}", other.map(|_| ())),
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn catalog_tables_exist_and_file_meta_upserts() {
+        let mut store = Store::open_in_memory().unwrap();
+        for t in ["exemplars", "tags"] {
+            let n: i64 = store
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?",
+                    params![t],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "{t}");
+        }
+        let meta = FileMeta {
+            filename: "g.nes#prg:0".into(),
+            platform: "nes".into(),
+            sha256: "abc".into(),
+            container: Some("mapper0".into()),
+            member: Some("prg0".into()),
+            load_addr: 0xC000,
+            origin: "static".into(),
+            parent_id: None,
+        };
+        let id = store.register_file(&meta).unwrap();
+        // Re-registering the same locator updates in place, same id.
+        let id2 = store.register_file(&FileMeta { sha256: "def".into(), ..meta.clone() }).unwrap();
+        assert_eq!(id, id2);
+        assert_eq!(store.file_with_sha("def").unwrap().as_deref(), Some("g.nes#prg:0"));
+        assert_eq!(store.file_with_sha("abc").unwrap(), None);
     }
 }

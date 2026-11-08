@@ -10,11 +10,42 @@ CREATE TABLE IF NOT EXISTS fragments(
 );
 CREATE INDEX IF NOT EXISTS idx_fragments_len ON fragments(len DESC);
 
--- Filenames are stored once; sources/contexts refer by id.
+-- One row per corpus *image* (DESIGN-phase3.md §1). Filenames are
+-- stored once; sources/contexts refer by id. `filename` is a locator:
+-- a path, or `path#member` for a member of a container.
 CREATE TABLE IF NOT EXISTS files(
   id INTEGER PRIMARY KEY,
-  filename TEXT NOT NULL UNIQUE
+  filename TEXT NOT NULL UNIQUE,
+  platform TEXT NOT NULL DEFAULT 'flat',
+  sha256 TEXT,
+  container TEXT,
+  member TEXT,
+  load_addr INTEGER NOT NULL DEFAULT 0,
+  origin TEXT NOT NULL DEFAULT 'static',
+  parent_id INTEGER REFERENCES files(id)
 );
+CREATE INDEX IF NOT EXISTS idx_files_sha ON files(sha256);
+
+-- First-seen occurrence of each fragment in its original form, so the
+-- catalog can show real addresses/operands without the corpus.
+CREATE TABLE IF NOT EXISTS exemplars(
+  fragid     INTEGER PRIMARY KEY REFERENCES fragments(id),
+  fileid     INTEGER NOT NULL REFERENCES files(id),
+  offset     INTEGER NOT NULL,
+  orig_addr  INTEGER NOT NULL,
+  orig_bytes BLOB NOT NULL
+);
+
+-- Catalog tags attach to clusters. `source` is 'auto:<pass>'
+-- (rebuildable by `catalog tag`) or 'manual'.
+CREATE TABLE IF NOT EXISTS tags(
+  cluster_id INTEGER NOT NULL,
+  tag        TEXT NOT NULL,
+  source     TEXT NOT NULL,
+  score      REAL,
+  PRIMARY KEY (cluster_id, tag, source)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_tags_tag ON tags(tag);
 
 -- File-level provenance only: which corpus files a fragment
 -- occurs in (no per-occurrence offset).

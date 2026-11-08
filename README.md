@@ -57,12 +57,33 @@ Scan a binary file into a new database:
 opcodesifter scan --db 6502.db --create file.bin
 ~~~
 
-Scan more files (provenance — source filename + byte offset — is
-recorded for every fragment):
+Scan more files, or whole directories (walked recursively for
+`dsk/do/po/d64/prg/a26/nes/bin/rom`). Each corpus file is opened by
+format into one or more addressed *images*:
+
+| Input | Images |
+|---|---|
+| Apple ][ `.dsk/.do/.po` | boot sector (`$0800`), each DOS 3.3 binary / ProDOS `BIN`/`SYS` file at its load address (unrecognized filesystem: one raw image) |
+| C64 `.d64` | each PRG at its load address; bare `.prg` likewise |
+| Atari 2600 `.a26` (or `.bin`/`.rom` under a `2600/`-style directory) | one image per bank (F8/FA/F6/F4/E0/E7; unknown layouts in 4K chunks) |
+| NES `.nes` | PRG banks at the addresses their mapper maps them (CHR skipped) |
+| anything else | flat bytes |
 
 ~~~
-opcodesifter scan --db 6502.db *.bin
+opcodesifter scan --db 6502.db "Atari 2600/" c64/*.d64 apple2/*.dsk *.nes
 ~~~
+
+Use `--platform apple2|c64|a26|nes|flat` to force the interpretation
+(e.g. `.bin` files that are 2600 ROMs). Byte-identical images are
+scanned once (`images: N found, M duplicate`). Provenance is
+file-level: every image is a `files` row (platform, container,
+member, load address, SHA-256) and `sources` says which images a
+fragment occurs in; the first occurrence of each fragment is also
+kept in original, un-canonicalized form in `exemplars` (see
+`DESIGN-phase3.md`).
+
+Databases carry a `schema_version`; an older database is refused
+with a message to rescan with `--create`.
 
 Flags: `--min-len` (default 2), `--max-len` (default 32; raise it for
 long routines), `--jobs`, `-v`, `--variant nmos|65c02` (default

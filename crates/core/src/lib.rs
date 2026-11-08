@@ -31,6 +31,6 @@ pub use fingerprint::{
     cluster_id, fingerprints, is_boring, is_too_much, noop_fingerprints, Fingerprint, Outputs,
     Symbol,
 };
-pub use provenance::{LocatedFragment, Provenance};
+pub use provenance::{LocatedFragment, Occurrence, Provenance};
 pub use validate::ValidateError;
 pub use vector::{test_vectors, TestVector};
