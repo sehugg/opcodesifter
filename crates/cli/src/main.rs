@@ -390,8 +390,8 @@ fn main() {
                 match result {
                     Ok(r) => {
                         println!("clusters={} tags_written={}", r.clusters, r.tags_written);
-                        for (name, n) in &r.probe_hits {
-                            println!("  probe {name}: {n} cluster(s)");
+                        for ((name, n), (_, bad)) in r.probe_hits.iter().zip(&r.probe_refuted) {
+                            println!("  probe {name}: {n} cluster(s) verified, {bad} refuted");
                         }
                     }
                     Err(e) => {

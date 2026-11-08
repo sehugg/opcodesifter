@@ -14,6 +14,7 @@
 //! failing where another succeeds — is a **refutation** and
 //! is recorded with the counterexample assignment.
 
+use crate::query::QuerySpec;
 use opcodesifter_core::executor::Executor;
 use opcodesifter_core::fingerprint::{default_value, Outputs, Symbol};
 use opcodesifter_core::opcode::{mem_access, opcode_for, reg_use_def, CpuVariant, MemRef, BIT_SP};
@@ -462,6 +463,135 @@ fn verify_dense(exec: &mut AnyExecutor, members: &[ClusterMember], domain: &Doma
         }
     }
     Verdict::Verified
+}
+
+// ---------------------------------------------------------------- spec check
+
+/// Spec verification (DESIGN-phase3.md §3): unlike the tiers above, which
+/// compare cluster members *with each other*, this checks one fragment
+/// against a query-DSL spec: every listed output must equal the spec
+/// expression on every sampled assignment of the spec's inputs.
+/// Spaces up to this size are enumerated; larger ones are sampled.
+pub const SPEC_EXHAUSTIVE_MAX: u64 = 1 << 18;
+/// Random samples drawn for a space too large to enumerate (on top of
+/// corner and single-dimension sweeps).
+pub const SPEC_SAMPLES: u64 = 1 << 16;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SpecVerdict {
+    /// Holds on the whole space (`exhaustive:N`) or on all samples.
+    Verified(String),
+    /// Counterexample description.
+    Refuted(String),
+}
+
+/// Domain made of exactly the spec's declared inputs (not derived from
+/// the fragment): other memory stays at the base-image value.
+fn spec_domain(spec: &QuerySpec) -> Domain {
+    let mut regs = 0u8;
+    let mut mem = Vec::new();
+    for sym in spec.inputs.keys() {
+        use opcodesifter_core::opcode::{BIT_A, BIT_C, BIT_N, BIT_V, BIT_X, BIT_Y, BIT_Z};
+        match sym {
+            Symbol::A => regs |= BIT_A,
+            Symbol::X => regs |= BIT_X,
+            Symbol::Y => regs |= BIT_Y,
+            Symbol::C => regs |= BIT_C,
+            Symbol::Z => regs |= BIT_Z,
+            Symbol::N => regs |= BIT_N,
+            Symbol::V => regs |= BIT_V,
+            _ => mem.push(*sym),
+        }
+    }
+    mem.sort();
+    Domain { regs, mem, sp: false, indexed: false }
+}
+
+/// Run `insns` on one assignment and compare with the spec.
+fn check_spec_assignment(
+    exec: &mut AnyExecutor,
+    insns: &[u8],
+    spec: &QuerySpec,
+    domain: &Domain,
+    assign: &Assignment,
+    base: &mut TestVector,
+) -> Option<String> {
+    let saved = vec_for(base, domain, assign);
+    let env: std::collections::HashMap<Symbol, u32> = domain_symbols(domain)
+        .into_iter()
+        .zip(assign.values.iter().map(|v| *v as u32))
+        .collect();
+    let why = match exec.run(insns, &*base) {
+        Err(e) => Some(format!("run failed ({e:?})")),
+        Ok(out) => spec.outputs.iter().find_map(|(sym, expr)| {
+            let want = expr.eval(&env) as u8;
+            let got = out.values.get(sym).copied().unwrap_or_else(|| default_value(&*base, *sym));
+            (want != got).then(|| format!("{} = {got:#04x}, spec says {want:#04x}", sym.as_str()))
+        }),
+    };
+    restore(base, &saved);
+    why.map(|w| format!("assignment {{{}}} -> {w}", fmt_assignment(domain, assign)))
+}
+
+/// Verify `insns` against `spec`. Memory outside the spec's inputs takes
+/// each of four base images in rotation, so a fragment that depends on
+/// scratch state it never initialized is caught.
+pub fn verify_spec(insns: &[u8], variant: CpuVariant, spec: &QuerySpec) -> SpecVerdict {
+    let domain = spec_domain(spec);
+    let syms = domain_symbols(&domain);
+    let mut exec = AnyExecutor::for_variant(variant);
+    let mut bases: Vec<TestVector> = [Base::Zero, Base::Ramp, Base::Checker, Base::Random(7)]
+        .iter()
+        .map(|b| base_image(*b))
+        .collect();
+    let mut k = 0usize;
+    let mut check = |assign: Assignment| {
+        let idx = k % bases.len();
+        k += 1;
+        check_spec_assignment(&mut exec, insns, spec, &domain, &assign, &mut bases[idx])
+    };
+    let n = domain.size();
+    if n <= SPEC_EXHAUSTIVE_MAX {
+        for i in 0..n {
+            if let Some(why) = check(assignment_at(&domain, i)) {
+                return SpecVerdict::Refuted(why);
+            }
+        }
+        return SpecVerdict::Verified(format!("exhaustive:{n}"));
+    }
+    let mut samples = 0u64;
+    let mut run = |values: Vec<u8>, samples: &mut u64| {
+        *samples += 1;
+        check(Assignment { values, sp: 0xff })
+    };
+    // Corners: every dimension at the same edge value.
+    for fill in [0x00u8, 0x01, 0x7f, 0x80, 0xff] {
+        let values = syms.iter().map(|s| (fill as u64 % sym_width(*s)) as u8).collect();
+        if let Some(why) = run(values, &mut samples) {
+            return SpecVerdict::Refuted(why);
+        }
+    }
+    // One dimension swept, the rest at 0 and at 0xff (flags: 0 and 1).
+    for dim in 0..syms.len() {
+        for rest in [0x00u8, 0xff] {
+            for v in 0..sym_width(syms[dim]) {
+                let mut values: Vec<u8> =
+                    syms.iter().map(|s| (rest as u64 % sym_width(*s)) as u8).collect();
+                values[dim] = v as u8;
+                if let Some(why) = run(values, &mut samples) {
+                    return SpecVerdict::Refuted(why);
+                }
+            }
+        }
+    }
+    let mut rng = XorShift(0x9e3779b97f4a7c15 ^ n.wrapping_mul(0x85ebca6b));
+    for _ in 0..SPEC_SAMPLES {
+        let values = syms.iter().map(|s| (rng.next() % sym_width(*s)) as u8).collect();
+        if let Some(why) = run(values, &mut samples) {
+            return SpecVerdict::Refuted(why);
+        }
+    }
+    SpecVerdict::Verified(format!("dense:{samples} samples"))
 }
 
 // ---------------------------------------------------------------- driver

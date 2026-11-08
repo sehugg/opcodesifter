@@ -1,6 +1,6 @@
 # Phase 3 Design: Corpus Catalog (images, provenance, tags, in-situ unpacking)
 
-**Status:** 3.1 done; 3.2 tagger done (guards in promote/optimize pending); 3.3 first cut done (no probe verification, no memcpy/memset); 3.4 designed.
+**Status:** 3.1 done; 3.2 tagger done (guards in promote/optimize pending); 3.3 done except Apple hires probe and memcpy/memset; 3.4 designed.
 **Date:** 2026-11-08
 **Audience:** implementers of the catalog work
 **Companion to:** `DESIGN.md` (architecture), `DESIGN-phase2.md` (liveness, promotion)
@@ -179,9 +179,11 @@ rescan).
   nibble swap, bit-reverse, popcount, BCD add, hex→ASCII, min/max, LFSR,
   Apple hires address, C64 row×40.
 - **Verification:** vectors filter, they do not prove
-  (`DESIGN.md` §2). Probe hits are verified with a larger random or
-  exhaustive check, reusing the promotion verifier if its API fits.
-  Each probe has a hand-assembled positive test.
+  (`DESIGN.md` §2). The promotion verifier compares members with each
+  other, so it did not fit; `promote::verify_spec` checks one fragment
+  against the spec (exhaustive ≤ 2^18, else sampled) and reuses its base
+  images and assignment helpers. Verified tags score 1.0; refuted
+  candidates are dropped. Each probe has a hand-assembled positive test.
 - **Gap:** memcpy/memset need multi-byte memory outputs that the
   scalar `zXX` DSL can't express; deferred as a DSL extension.
 - **Later (not in 3.x):** function-vs-macro scoring (JSR call-site

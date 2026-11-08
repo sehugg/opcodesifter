@@ -15,8 +15,21 @@
 - `probes/starter.json` (embedded in the binary): neg8, abs8, nibble-swap,
   mul3, mul10, hex-to-ascii, popcount, min8, max8, inc16, dec16. Probes
   constrain only the outputs they list, so a realization longer than the
-  probe's `max_len` (default 12 bytes) does not count. Probe tags carry
-  score 0.5: matched on the test vectors only, not proven.
+  probe's `max_len` (default 12 bytes) does not count.
+- Probe hits are verified: each candidate fragment is checked against the
+  probe's spec by `promote::verify_spec` (exhaustive up to 2^18 input
+  assignments, otherwise corner/sweep/random sampling) over rotating base
+  images. A cluster gets its `algo:*` tag (score 1.0) only if a short
+  realization passes; vector-only false positives are dropped and
+  reported as "refuted" by `catalog tag`.
+- New starter probes: mul8, add16, sub16, cmp16, neg16, bit-reverse,
+  bcd-add (NMOS decimal ADC after CLC), lfsr8-r/-l (Galois $B8/$1D),
+  row40 (C64 row*40). 16-bit probes assume the operand order lo/lo/hi/hi
+  of canonical zero-page numbering (z20 a.lo, z21 b.lo, z22 a.hi, z23 b.hi).
+  Every starter probe has a hand-assembled positive test.
+- Not done: Apple hires row address (real code is mostly table-driven,
+  and a hand-assembled case is >40 bytes) and memcpy/memset (needs
+  multi-byte memory outputs in the DSL).
 
 ### Phase 3.2 — hardware-touch tagging (DESIGN-phase3.md §2)
 

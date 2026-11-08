@@ -7,6 +7,7 @@
 //! branchy, ends-rts, const-time), `hw` (regions from `sources.hw_mask`),
 //! `path` (titles), and `probe` (canned function specs).
 
+use crate::promote::{verify_spec, SpecVerdict};
 use crate::query::{parse_spec, run_query, QuerySpec};
 use opcodesifter_core::opcode::{opcode_for, CpuVariant};
 use opcodesifter_core::platform::{mask_names, Machine};
@@ -21,9 +22,9 @@ const STARTER_PROBES: &str = include_str!("../../../probes/starter.json");
 /// no `title:*` tags (they would just be noise).
 const MAX_TITLE_TAGS: usize = 3;
 
-/// Probe matches are filtered by the 16 test vectors only (DESIGN.md §2:
-/// vectors filter, they do not prove), hence a score below 1.
-const PROBE_SCORE: f64 = 0.5;
+/// Score of a probe tag whose realization passed `promote::verify_spec`
+/// (exhaustive or dense check against the spec).
+const PROBE_VERIFIED_SCORE: f64 = 1.0;
 
 /// Probes constrain only the outputs they list, so any fragment that
 /// computes the same value *and then does more* also matches. A
@@ -45,6 +46,9 @@ pub struct TagReport {
     pub tags_written: usize,
     /// (probe name, clusters tagged)
     pub probe_hits: Vec<(String, usize)>,
+    /// (probe name, fragments that matched the test vectors but failed
+    /// verification: false positives of the 16-vector filter)
+    pub probe_refuted: Vec<(String, usize)>,
 }
 
 /// Parse a probe file: a JSON array of `{name, tag, spec}`.
@@ -216,13 +220,28 @@ pub fn run_tag(db_path: &Path, probes: &[Probe]) -> Result<TagReport, String> {
     }
 
     for p in probes {
+        // The vectors only filter (DESIGN.md §2); each short candidate is
+        // checked against the spec and a cluster is tagged iff one of its
+        // realizations holds up.
         let hits = run_query(&store, &p.spec, None)?;
-        let ids: BTreeSet<i64> =
-            hits.iter().filter(|h| h.len <= p.max_len).map(|h| h.cluster_id).collect();
+        let mut ids: BTreeSet<i64> = BTreeSet::new();
+        let mut refuted = 0;
+        for h in hits.iter().filter(|h| h.len <= p.max_len) {
+            if ids.contains(&h.cluster_id) {
+                continue;
+            }
+            match verify_spec(&h.insns, variant, &p.spec) {
+                SpecVerdict::Verified(_) => {
+                    ids.insert(h.cluster_id);
+                }
+                SpecVerdict::Refuted(_) => refuted += 1,
+            }
+        }
         for id in &ids {
-            push(*id, p.tag.clone(), "probe", PROBE_SCORE);
+            push(*id, p.tag.clone(), "probe", PROBE_VERIFIED_SCORE);
         }
         report.probe_hits.push((p.name.clone(), ids.len()));
+        report.probe_refuted.push((p.name.clone(), refuted));
     }
 
     report.tags_written = store.replace_auto_tags(&rows).map_err(|e| e.to_string())?;
@@ -332,6 +351,7 @@ mod tests {
 
         let probes = load_probes(None).unwrap();
         let first = run_tag(&db, &probes).unwrap();
+        assert_eq!(first.probe_refuted.iter().map(|(_, n)| n).sum::<usize>(), 0);
         let mut store = Store::open(&db).unwrap();
         let mul10 = store.clusters_with_tag("algo:mul10").unwrap();
         assert!(!mul10.is_empty(), "mul10 probe should hit {:?}", first.probe_hits);
@@ -348,6 +368,115 @@ mod tests {
         let store = Store::open(&db).unwrap();
         assert!(store.tags_for(mul10[0]).unwrap().contains(&manual));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Hand-assembled positive case for every starter probe: (tag, code).
+    /// Operands use the canonical zero-page numbering ($20, $21, ...).
+    const PROBE_CASES: &[(&str, &[u8])] = &[
+        // EOR #$FF; CLC; ADC #1
+        ("algo:neg8", &[0x49, 0xff, 0x18, 0x69, 0x01]),
+        // ORA #0 (set N); BPL +5; EOR #$FF; CLC; ADC #1
+        ("algo:abs8", &[0x09, 0x00, 0x10, 0x05, 0x49, 0xff, 0x18, 0x69, 0x01]),
+        // 4x (ASL A; ADC #0): rotate left 4
+        ("algo:nibble-swap", &[0x0a, 0x69, 0, 0x0a, 0x69, 0, 0x0a, 0x69, 0, 0x0a, 0x69, 0]),
+        // ASL; STA $20; ASL; ASL; CLC; ADC $20
+        ("algo:mul10", &[0x0a, 0x85, 0x20, 0x0a, 0x0a, 0x18, 0x65, 0x20]),
+        // STA $20; ASL; CLC; ADC $20
+        ("algo:mul3", &[0x85, 0x20, 0x0a, 0x18, 0x65, 0x20]),
+        // AND #$0F; CMP #$0A; BCC +2; ADC #6; ADC #$30
+        ("algo:hex-to-ascii", &[0x29, 0x0f, 0xc9, 0x0a, 0x90, 0x02, 0x69, 0x06, 0x69, 0x30]),
+        // STA $20; LDX #8; LDA #0; loop: LSR $20; ADC #0; DEX; BNE loop
+        ("algo:popcount", &[0x85, 0x20, 0xa2, 0x08, 0xa9, 0x00, 0x46, 0x20, 0x69, 0x00, 0xca, 0xd0, 0xf9]),
+        // CMP $20; BCC +2; LDA $20
+        ("algo:min8", &[0xc5, 0x20, 0x90, 0x02, 0xa5, 0x20]),
+        // CMP $20; BCS +2; LDA $20
+        ("algo:max8", &[0xc5, 0x20, 0xb0, 0x02, 0xa5, 0x20]),
+        // INC $20; BNE +2; INC $21
+        ("algo:inc16", &[0xe6, 0x20, 0xd0, 0x02, 0xe6, 0x21]),
+        // LDA $20; BNE +2; DEC $21; DEC $20
+        ("algo:dec16", &[0xa5, 0x20, 0xd0, 0x02, 0xc6, 0x21, 0xc6, 0x20]),
+        // STA $20; STX $21; LDA #0; LDY #8; loop: LSR $21; BCC +3; CLC; ADC $20;
+        // ASL $20; DEY; BNE loop   (shift-and-add, A = A*X mod 256)
+        ("algo:mul8", &[0x85, 0x20, 0x86, 0x21, 0xa9, 0x00, 0xa0, 0x08, 0x46, 0x21, 0x90, 0x03,
+                        0x18, 0x65, 0x20, 0x06, 0x20, 0x88, 0xd0, 0xf4]),
+        // CLC; LDA $20; ADC $21; STA $20; LDA $22; ADC $23; STA $22
+        ("algo:add16", &[0x18, 0xa5, 0x20, 0x65, 0x21, 0x85, 0x20, 0xa5, 0x22, 0x65, 0x23, 0x85, 0x22]),
+        // SEC; LDA $20; SBC $21; STA $20; LDA $22; SBC $23; STA $22
+        ("algo:sub16", &[0x38, 0xa5, 0x20, 0xe5, 0x21, 0x85, 0x20, 0xa5, 0x22, 0xe5, 0x23, 0x85, 0x22]),
+        // LDA $20; CMP $21; LDA $22; SBC $23   (C = a >= b)
+        ("algo:cmp16", &[0xa5, 0x20, 0xc5, 0x21, 0xa5, 0x22, 0xe5, 0x23]),
+        // SEC; LDA #0; SBC $20; STA $20; LDA #0; SBC $21; STA $21
+        ("algo:neg16", &[0x38, 0xa9, 0x00, 0xe5, 0x20, 0x85, 0x20, 0xa9, 0x00, 0xe5, 0x21, 0x85, 0x21]),
+        // STA $20; LDA #0; LDX #8; loop: ASL $20; ROR A; DEX; BNE loop
+        ("algo:bit-reverse", &[0x85, 0x20, 0xa9, 0x00, 0xa2, 0x08, 0x06, 0x20, 0x6a, 0xca, 0xd0, 0xfa]),
+        // SED; CLC; ADC $20; CLD
+        ("algo:bcd-add", &[0xf8, 0x18, 0x65, 0x20, 0xd8]),
+        // LDA $20; LSR A; BCC +2; EOR #$B8; STA $20
+        ("algo:lfsr8", &[0xa5, 0x20, 0x4a, 0x90, 0x02, 0x49, 0xb8, 0x85, 0x20]),
+        // LDA $20; ASL A; BCC +2; EOR #$1D; STA $20
+        ("algo:lfsr8", &[0xa5, 0x20, 0x0a, 0x90, 0x02, 0x49, 0x1d, 0x85, 0x20]),
+        // STA $20; STA $21; LDA #0; STA $22; (ASL $20; ROL $22) x2; CLC; LDA $20;
+        // ADC $21; STA $20; LDA $22; ADC #0; STA $22; (ASL $20; ROL $22) x3   (y*5*8)
+        ("algo:row40", &[0x85, 0x20, 0x85, 0x21, 0xa9, 0x00, 0x85, 0x22,
+                         0x06, 0x20, 0x26, 0x22, 0x06, 0x20, 0x26, 0x22,
+                         0x18, 0xa5, 0x20, 0x65, 0x21, 0x85, 0x20, 0xa5, 0x22, 0x69, 0x00, 0x85, 0x22,
+                         0x06, 0x20, 0x26, 0x22, 0x06, 0x20, 0x26, 0x22, 0x06, 0x20, 0x26, 0x22]),
+    ];
+
+    /// Every starter probe finds its hand-assembled routine, with a
+    /// verified (score 1.0) tag, and every probe has a case.
+    #[test]
+    fn every_starter_probe_has_a_verified_positive_case() {
+        use crate::scan::{scan_files, ScanOptions};
+        let dir = std::env::temp_dir().join(format!("opcodesifter-probes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let probes = load_probes(None).unwrap();
+        for p in &probes {
+            assert!(PROBE_CASES.iter().any(|(t, _)| *t == p.tag), "no positive case for {}", p.name);
+        }
+        for (i, (tag, code)) in PROBE_CASES.iter().enumerate() {
+            let prg = dir.join(format!("case{i}.prg"));
+            let db = dir.join(format!("case{i}.db"));
+            let _ = std::fs::remove_file(&db);
+            let mut bytes = vec![0x00, 0xc0];
+            bytes.extend_from_slice(code);
+            bytes.push(0x60); // RTS: a branch past the last insn lands on it
+            std::fs::write(&prg, bytes).unwrap();
+            let o = ScanOptions {
+                db: db.clone(), create: true, files: vec![prg], verbose: false, jobs: 2,
+                min_len: 2, max_len: 48, variant: CpuVariant::Nmos, decode_first: false, platform: None,
+            };
+            scan_files(&o).unwrap();
+            run_tag(&db, &probes).unwrap();
+            let store = Store::open(&db).unwrap();
+            let ids = store.clusters_with_tag(tag).unwrap();
+            assert!(!ids.is_empty(), "{tag}: case {i} was not tagged");
+            let verified = ids.iter().any(|id| {
+                store.tags_for(*id).unwrap().iter().any(|t| t.tag == *tag && t.score == PROBE_VERIFIED_SCORE)
+            });
+            assert!(verified, "{tag}: case {i} tagged without a verified score");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A fragment that equals `A*10` except where the result is `$0A`
+    /// (inputs 1 and 129) passes the 16 vectors, but the exhaustive
+    /// check refutes it.
+    #[test]
+    fn verify_spec_refutes_a_near_miss() {
+        let spec = parse_spec(r#"{"inputs":{"A":"reg"},"outputs":{"A":"A*10"}}"#).unwrap();
+        let mul10 = [0x0a, 0x85, 0x20, 0x0a, 0x0a, 0x18, 0x65, 0x20];
+        assert_eq!(
+            verify_spec(&mul10, CpuVariant::Nmos, &spec),
+            SpecVerdict::Verified("exhaustive:256".into())
+        );
+        // ...; CMP #$0A; BNE +2; LDA #0
+        let mut bad = mul10.to_vec();
+        bad.extend_from_slice(&[0xc9, 0x0a, 0xd0, 0x02, 0xa9, 0x00]);
+        match verify_spec(&bad, CpuVariant::Nmos, &spec) {
+            SpecVerdict::Refuted(why) => assert!(why.contains("A=0x01"), "{why}"),
+            v => panic!("expected refutation, got {v:?}"),
+        }
     }
 
     #[test]
